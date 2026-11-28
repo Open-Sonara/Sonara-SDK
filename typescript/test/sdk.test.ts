@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { EventParser, SonaraAPIError, SonaraClient, checkManifest, events, ui, type Manifest } from "../src/index.js";
 import { createLogger } from "../src/log.js";
-import { Module, sign, verify } from "../src/module.js";
+import { Module, audioClip, sign, verify } from "../src/module.js";
 import { MockSonara, SonaraHarness } from "../src/testing.js";
 
 function makeModule(): Module {
@@ -148,4 +148,13 @@ test("json logging", () => {
   assert.equal(entry.level, "info");
   assert.equal(entry.files, 12);
   assert.equal(entry.logger, "hello");
+});
+
+test("recognition requests carry audio for granted modules", () => {
+  const request = (body: Record<string, unknown>) => ({ method: "POST", path: "/recognition/identify", body, userId: null, headers: {} });
+  const data = Buffer.from("ID3-clip").toString("base64");
+  assert.deepEqual(audioClip(request({ source: "microphone", audio: { format: "mp3", data, duration_s: 15 } })), new Uint8Array(Buffer.from("ID3-clip")));
+  assert.equal(audioClip(request({ source: "library", fingerprint: "AAAA" })), undefined);
+  assert.equal(audioClip(request({ audio: { format: "wav", data } })), undefined);
+  assert.equal(audioClip(request({ audio: { format: "mp3", data: "!!" } })), undefined);
 });

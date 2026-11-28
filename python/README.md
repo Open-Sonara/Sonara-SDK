@@ -4,7 +4,7 @@ The Python SDK for [Sonara](https://github.com/Open-Sonara/Sonara). It covers th
 
 - **Calling the API.** `SonaraClient` works with an API key or a module's service key. Errors come back typed, and rate-limited calls are retried.
 - **Receiving events.** `events()` reads server-sent events and resumes where it left off after a reconnect.
-- **Writing modules.** `Module` handles signature checks, hooks, health, declarative UI pages, context actions, catalog provider and recognition operations, and a small HTTP server that needs nothing outside the standard library.
+- **Writing modules.** `Module` handles signature checks, hooks, health, declarative UI pages, context actions, catalog provider and recognition operations, and a small HTTP server that needs nothing outside the standard library. Recognition modules granted `recognition:audio` read the clip Sonara sends with `request.audio()`.
 
 It also includes manifest helpers, JSON logging, a mock Sonara server and a test harness. The `sonara-registry` tool publishes modules in a module directory.
 

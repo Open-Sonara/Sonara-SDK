@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 
@@ -140,3 +141,21 @@ def test_signature_vector_shared_with_the_server_and_typescript() -> None:
     assert (
         sign("k", "1", "post", "/p", b"b") == "sha256=c72820576ec1464f7e3adfe2de0f8e1ad5111ce5f0ab80e2f0f75e9066604844"
     )
+
+
+def test_recognition_requests_carry_audio_for_granted_modules() -> None:
+    module = Module("community.example.listen")
+    heard: list[tuple[str, bytes | None]] = []
+
+    @module.recognize
+    def identify(request):  # type: ignore[no-untyped-def]
+        heard.append((request.body["source"], request.audio()))
+        return {"candidates": [{"score": 0.9, "title": "Road", "artist": "Band"}] if request.audio() else []}
+
+    harness = SonaraHarness(module)
+    clip = {"format": "mp3", "data": base64.b64encode(b"ID3-clip").decode(), "duration_s": 15.0}
+    status, data = harness.call("POST", "/recognition/identify", {"source": "microphone", "audio": clip})
+    assert status == 200 and data["candidates"][0]["title"] == "Road"
+    harness.call("POST", "/recognition/identify", {"source": "library", "fingerprint": "AAAA", "duration_s": 3.0})
+    harness.call("POST", "/recognition/identify", {"source": "library", "audio": {"format": "mp3", "data": "!!"}})
+    assert heard == [("microphone", b"ID3-clip"), ("library", None), ("library", None)]

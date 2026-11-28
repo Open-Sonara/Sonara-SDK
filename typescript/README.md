@@ -5,7 +5,7 @@ The TypeScript and JavaScript SDK for [Sonara](https://github.com/Open-Sonara/So
 | Import | Runs in | What it is for |
 |--------|---------|----------------|
 | `sonara-sdk` | Node 20+ and browsers | `SonaraClient` (REST API, typed errors, retries), `events()` (server-sent events with resume), `ui` blocks, manifest types and `checkManifest` |
-| `sonara-sdk/module` | Node | `Module`: signature checks, hooks, health, declarative UI pages, context actions, provider and recognition operations, and an HTTP server |
+| `sonara-sdk/module` | Node | `Module`: signature checks, hooks, health, declarative UI pages, context actions, provider and recognition operations (`audioClip(request)` for modules granted `recognition:audio`), and an HTTP server |
 | `sonara-sdk/testing` | Node | `SonaraHarness`, which calls a module the way Sonara does, and `MockSonara`, an in-memory API server on localhost |
 | `sonara-sdk/log` | Node | JSON logging |
 

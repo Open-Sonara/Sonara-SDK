@@ -4,6 +4,9 @@ All notable changes to the Sonara SDKs. The format follows [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Added
+- The `recognition:audio` permission: recognition modules granted it receive an MP3 clip with each request (`source: "library"` or `"microphone"`). Python `Request.audio()` and TypeScript `audioClip(request)` decode it.
+
 ### Changed
 - **License:** the SDKs are now MIT (previously AGPL-3.0-or-later), so modules and tools built with them can use any license.
 - Moved out of the Sonara repository into its own repository: `python/`, `typescript/` and `protocol/`. The example module moved to [Open-Sonara/Sonara-Modules](https://github.com/Open-Sonara/Sonara-Modules).

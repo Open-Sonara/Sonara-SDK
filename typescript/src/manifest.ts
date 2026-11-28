@@ -5,7 +5,8 @@
 
 export const PERMISSIONS = [
   "library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
-  "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe", "users:read",
+  "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
+  "recognition:audio", "users:read",
 ] as const;
 
 export const EVENTS = [

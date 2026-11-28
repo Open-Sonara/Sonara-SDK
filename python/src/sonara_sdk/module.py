@@ -24,6 +24,7 @@ and API key arrive with ``POST /sonara/v1/activate`` (or can be set from the env
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -80,6 +81,22 @@ class Request:
     body: dict[str, Any]
     user_id: str | None
     headers: dict[str, str]
+
+    def audio(self, *, max_bytes: int = 4_000_000) -> bytes | None:
+        """The MP3 clip of a recognition request, or None.
+
+        Sonara sends ``audio: {format: "mp3", data: <base64>, duration_s}`` only to modules granted
+        ``recognition:audio``: about 15 seconds of a library track (``source: "library"``, with the fingerprint)
+        or a microphone recording (``source: "microphone"``, audio only).
+        """
+        clip = self.body.get("audio")
+        if not isinstance(clip, dict) or clip.get("format") != "mp3" or not isinstance(clip.get("data"), str):
+            return None
+        try:
+            data = base64.b64decode(clip["data"], validate=True)
+        except ValueError:
+            return None
+        return data if 0 < len(data) <= max_bytes else None
 
 
 Handler = Callable[[Request], Any]

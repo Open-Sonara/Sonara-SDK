@@ -16,7 +16,7 @@ ID = re.compile(r"^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$")
 SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
-               "users:read"}  # fmt: skip
+               "recognition:audio", "users:read"}  # fmt: skip
 CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
                 "recognition_provider", "acquisition_provider", "library_scanner", "filesystem_integration",
                 "storage_integration", "notification_integration", "automation_integration", "ui_extension",

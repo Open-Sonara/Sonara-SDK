@@ -81,6 +81,19 @@ export interface ModuleRequest {
   headers: Record<string, string>;
 }
 
+/**
+ * The MP3 clip of a recognition request, or undefined. Sonara sends `audio: { format: "mp3", data, duration_s }`
+ * only to modules granted `recognition:audio`: about 15 seconds of a library track (`source: "library"`) or a
+ * microphone recording (`source: "microphone"`).
+ */
+export function audioClip(request: ModuleRequest, maxBytes = 4_000_000): Uint8Array | undefined {
+  const clip = request.body.audio as { format?: unknown; data?: unknown } | undefined;
+  if (!clip || typeof clip !== "object" || clip.format !== "mp3" || typeof clip.data !== "string") return undefined;
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clip.data)) return undefined;
+  const bytes = new Uint8Array(Buffer.from(clip.data, "base64"));
+  return bytes.length > 0 && bytes.length <= maxBytes ? bytes : undefined;
+}
+
 export interface ModuleResponse {
   status: number;
   body: unknown;
