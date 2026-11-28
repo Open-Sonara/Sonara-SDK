@@ -98,4 +98,4 @@ python -m pytest            # tests
 ruff check . && ruff format --check . && mypy src
 ```
 
-Licensed under AGPL-3.0-or-later, like Sonara.
+MIT-licensed: use it in modules and tools under any license, open or closed.

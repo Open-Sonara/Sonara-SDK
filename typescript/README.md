@@ -79,4 +79,4 @@ npm install
 npm test          # compiles to dist/ and runs node --test
 ```
 
-The protocol and manifest are documented in [docs/MODULES.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/MODULES.md) and [docs/SDK.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/SDK.md). Licensed under AGPL-3.0-or-later, like Sonara.
+The protocol and manifest are documented in [docs/MODULES.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/MODULES.md) and [docs/SDK.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/SDK.md). MIT-licensed: use it in modules and tools under any license, open or closed.

@@ -5,6 +5,7 @@ All notable changes to the Sonara SDKs. The format follows [Keep a Changelog](ht
 ## [Unreleased]
 
 ### Changed
+- **License:** the SDKs are now MIT (previously AGPL-3.0-or-later), so modules and tools built with them can use any license.
 - Moved out of the Sonara repository into its own repository: `python/`, `typescript/` and `protocol/`. The example module moved to [Open-Sonara/sonara-modules](https://github.com/Open-Sonara/sonara-modules).
 - Both SDKs test their permission, event, capability, interface-key and block-type lists, and the request signature, against `protocol/module-protocol-v1.json`. `scripts/sync_protocol.py` refreshes that file from Sonara.
 - The Python SDK checks capabilities in `Manifest.check()`, and exports `CAPABILITIES` and `FRONTEND_KEYS`. The TypeScript SDK exports `FRONTEND_KEYS`.
