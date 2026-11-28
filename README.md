@@ -52,4 +52,4 @@ CI runs from the Actions tab: [.github/workflows/ci.yml](.github/workflows/ci.ym
 
 ## License
 
-MIT ([LICENSE](LICENSE)). Modules and tools built with the SDKs can use any license, open or closed. Sonara itself stays AGPL-3.0-or-later, but talking to it over its API or the module protocol doesn't make your code a derivative of it.
+MIT ([LICENSE](LICENSE)). Modules and tools built with the SDKs can use any license, open or closed. Sonara itself stays AGPL-3.0-or-later; modules run as separate services that talk to it over HTTP.
