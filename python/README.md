@@ -82,7 +82,7 @@ with MockSonara() as sonara:  # a real HTTP server on localhost
 ## Publishing in a module directory
 
 ```bash
-sonara-registry keygen registry-key.pem          # prints the public key for SONARA_MODULE_REGISTRY_PUBLIC_KEY
+sonara-registry keygen registry-key.pem          # prints the public key for SONARA_OFFICIAL_/COMMUNITY_MODULES_PUBLIC_KEY
 sonara-registry release manifest.json https://example.org/hello/1.0.0/manifest.json --key registry-key.pem
 sonara-registry sign registry.json --key registry-key.pem
 sonara-registry verify registry.json --public-key <base64 public key>

@@ -3,9 +3,9 @@
 A directory is a JSON index. Each module lists its releases with the manifest address and the manifest's SHA-256
 checksum; Sonara refuses a manifest whose checksum differs. Directories can be signed with an Ed25519 key: the
 signature of the exact index bytes goes next to it as ``registry.json.sig``, and servers that set
-``SONARA_MODULE_REGISTRY_PUBLIC_KEY`` refuse an index without a valid one.
+``SONARA_OFFICIAL_MODULES_PUBLIC_KEY`` or ``SONARA_COMMUNITY_MODULES_PUBLIC_KEY`` refuse an index without a valid one.
 
-    sonara-registry keygen registry-key.pem            # prints the public key for SONARA_MODULE_REGISTRY_PUBLIC_KEY
+    sonara-registry keygen registry-key.pem            # prints the public key for the directory's *_MODULES_PUBLIC_KEY
     sonara-registry release manifest.json https://example.org/hello/1.0.0/manifest.json --key registry-key.pem
     sonara-registry sign registry.json --key registry-key.pem     # writes registry.json.sig
     sonara-registry verify registry.json --public-key <base64>
