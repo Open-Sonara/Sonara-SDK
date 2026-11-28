@@ -17,6 +17,15 @@ SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
                "users:read"}  # fmt: skip
+CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
+                "recognition_provider", "acquisition_provider", "library_scanner", "filesystem_integration",
+                "storage_integration", "notification_integration", "automation_integration", "ui_extension",
+                "audio_analysis", "recommendation_engine", "export_provider", "theme",
+                "authentication_integration"}  # fmt: skip
+UNSUPPORTED_CAPABILITIES = {"authentication_integration"}
+FRONTEND_KEYS = ("sidebar", "settings_panels", "dashboard_cards", "context_actions", "page_actions",
+                 "import_providers", "discovery_sections", "metadata_fields", "rewind_cards", "right_panels",
+                 "themes")  # fmt: skip
 EVENTS = {"track.discovered", "track.imported", "track.identification_requested", "track.metadata_updated",
           "track.analysis_completed", "track.duplicate_detected", "playlist.created", "playlist.updated",
           "playlist.sync_completed", "playback.started", "playback.completed", "discovery.requested",
@@ -76,6 +85,10 @@ class Manifest:
             problems.append("entrypoint: an http(s) address")
         problems += [f"permissions: unknown {p}" for p in self.permissions if p not in PERMISSIONS]
         problems += [f"events: unknown {e}" for e in self.events if e not in EVENTS]
+        problems += [f"capabilities: unknown {c}" for c in self.capabilities if c not in CAPABILITIES]
+        problems += [f"capabilities: {c} isn't available to modules" for c in self.capabilities
+                     if c in UNSUPPORTED_CAPABILITIES]  # fmt: skip
+        problems += [f"frontend: unknown {k}" for k in self.frontend if k not in FRONTEND_KEYS]
         if self.events and "events:subscribe" not in self.permissions:
             problems.append("events need the events:subscribe permission")
         return problems

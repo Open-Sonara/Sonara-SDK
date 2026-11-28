@@ -8,6 +8,11 @@ authors = [{ name = "Zoey Hart" }]
 requires-python = ">=3.11"
 dependencies = ["httpx>=0.27"]
 
+[project.urls]
+Homepage = "https://github.com/Open-Sonara/Sonara-SDK"
+Repository = "https://github.com/Open-Sonara/Sonara-SDK"
+Documentation = "https://github.com/Open-Sonara/Sonara/blob/main/docs/SDK.md"
+
 [project.optional-dependencies]
 registry = ["cryptography>=42"]
 test = ["pytest>=8", "cryptography>=42"]

@@ -1,0 +1,55 @@
+# Sonara SDK
+
+The official software development kits for [Sonara](https://github.com/Open-Sonara/Sonara), the self-hosted music platform. Both kits cover the REST API, live events and the module protocol, and both come with testing tools.
+
+| Folder | What it is |
+|--------|------------|
+| [python/](python) | `sonara-sdk` for Python 3.11+: API client, events, module toolkit, UI blocks, manifest checks, JSON logging, test harness, mock server, and the `sonara-registry` tool for module directories |
+| [typescript/](typescript) | `sonara-sdk` for Node 20+ (the API client and events also work in browsers): the same pieces, with no runtime dependencies |
+| [protocol/](protocol) | `module-protocol-v1.json`, a machine-readable description of the module protocol, copied from Sonara. Both SDKs test their constants against it. |
+
+Modules built with the SDKs, including Listening Journal, the complete example to start from, are in [Open-Sonara/sonara-modules](https://github.com/Open-Sonara/sonara-modules).
+
+## Install
+
+The packages aren't on PyPI or npm yet. Install them from this repository:
+
+```bash
+pip install "sonara-sdk @ git+https://github.com/Open-Sonara/Sonara-SDK#subdirectory=python"
+# with the module directory signing tools:
+pip install "sonara-sdk[registry] @ git+https://github.com/Open-Sonara/Sonara-SDK#subdirectory=python"
+```
+
+For TypeScript, clone the repository and build the package (`cd typescript && npm install && npm run build`). Then depend on it by path, or with `npm pack`.
+
+## Documentation
+
+- [python/README.md](python/README.md) and [typescript/README.md](typescript/README.md) cover how to use each SDK.
+- [Sonara's docs/SDK.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/SDK.md) is the overview, and holds the versioning and deprecation policy.
+- [Sonara's docs/MODULES.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/MODULES.md) is the module protocol reference: requests, hooks, interface blocks, providers, recognition and the community module directory.
+- [Sonara's docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/DEVELOPERS.md) covers API keys, scopes and real-time events.
+
+## Compatibility
+
+The SDKs speak module protocol version 1 (`sonara_api_version: "1"`) and Sonara's `/api/v1` REST API. Within a version, Sonara only adds things. Removals come with a new version and a deprecation period; see the policy in docs/SDK.md.
+
+`protocol/module-protocol-v1.json` is the contract. Sonara generates it from its own code and checks it in its tests. Both SDKs check their permission, event, capability, interface and block lists, and the request signature, against it. To pick up changes from Sonara:
+
+```bash
+python scripts/sync_protocol.py          # downloads the current file from Open-Sonara/Sonara
+```
+
+Then run the tests. Anything that fails is what the SDKs need to catch up on.
+
+## Development
+
+```bash
+cd python && python -m pytest && ruff check . && ruff format --check . && mypy src
+cd typescript && npm install && npm test
+```
+
+CI runs from the Actions tab: [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+## License
+
+The SDKs are licensed under AGPL-3.0-or-later, like Sonara ([LICENSE](LICENSE)).

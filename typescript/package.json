@@ -4,6 +4,12 @@
   "description": "TypeScript/JavaScript SDK for Sonara: API client, events, module toolkit, UI blocks, manifests and a mock server.",
   "license": "AGPL-3.0-or-later",
   "author": "Zoey Hart",
+  "homepage": "https://github.com/Open-Sonara/Sonara-SDK",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Open-Sonara/Sonara-SDK.git",
+    "directory": "typescript"
+  },
   "type": "module",
   "engines": {
     "node": ">=20"

@@ -1,0 +1,45 @@
+name: CI
+
+# Runs manually from the Actions tab, like Sonara's CI while automatic triggers are paused.
+# To run on every change, add:
+#   push:
+#     branches: [main]
+#   pull_request:
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e "python[test]" ruff mypy
+      - name: Lint and types
+        working-directory: python
+        run: ruff check . && ruff format --check . && mypy src
+      - name: Tests
+        working-directory: python
+        run: python -m pytest
+
+  typescript:
+    name: TypeScript SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install
+        working-directory: typescript
+        run: npm install
+      - name: Build and test
+        working-directory: typescript
+        run: npm test

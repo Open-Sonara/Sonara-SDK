@@ -1,6 +1,6 @@
 # Sonara SDK for Python
 
-The Python SDK for [Sonara](../../README.md). It covers three jobs:
+The Python SDK for [Sonara](https://github.com/Open-Sonara/Sonara). It covers three jobs:
 
 - **Calling the API.** `SonaraClient` works with an API key or a module's service key. Errors come back typed, and rate-limited calls are retried.
 - **Receiving events.** `events()` reads server-sent events and resumes where it left off after a reconnect.
@@ -11,7 +11,8 @@ It also includes manifest helpers, JSON logging, a mock Sonara server and a test
 Requires Python 3.11+ and `httpx`.
 
 ```bash
-pip install ./sdk/python                # or: pip install "sonara-sdk[registry]" for signing tools
+pip install "sonara-sdk @ git+https://github.com/Open-Sonara/Sonara-SDK#subdirectory=python"
+pip install "sonara-sdk[registry] @ git+https://github.com/Open-Sonara/Sonara-SDK#subdirectory=python"   # with the signing tools
 ```
 
 ## Calling the API
@@ -28,7 +29,7 @@ with SonaraClient("https://music.example.org", "snr_…") as sonara:
         print(error.status, error.code, error.fields)
 ```
 
-Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](../../docs/DEVELOPERS.md).
+Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/DEVELOPERS.md).
 
 ## Events
 
@@ -62,7 +63,7 @@ def status(request):
 module.serve(port=8080)
 ```
 
-Sonara signs every request it sends. `Module.handle` refuses requests that are unsigned, older than five minutes or changed in transit. The module's secret, API key and configuration arrive on activation. With `manifest=` set, `GET /manifest.json` serves the manifest, so an administrator can register the module by its address. [examples/sonara-example-module](../../examples/sonara-example-module) is a complete module with tests and a Dockerfile.
+Sonara signs every request it sends. `Module.handle` refuses requests that are unsigned, older than five minutes or changed in transit. The module's secret, API key and configuration arrive on activation. With `manifest=` set, `GET /manifest.json` serves the manifest, so an administrator can register the module by its address. [Listening Journal](https://github.com/Open-Sonara/sonara-modules/tree/main/listening-journal) in sonara-modules is a complete module with tests and a Dockerfile.
 
 ## Testing
 
@@ -87,12 +88,12 @@ sonara-registry sign registry.json --key registry-key.pem
 sonara-registry verify registry.json --public-key <base64 public key>
 ```
 
-The index format is described in [docs/MODULES.md](../../docs/MODULES.md#community-module-directory).
+The index format is described in [docs/MODULES.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/MODULES.md#community-module-directory).
 
 ## Development
 
 ```bash
-cd sdk/python
+cd python
 python -m pytest            # tests
 ruff check . && ruff format --check . && mypy src
 ```

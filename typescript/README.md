@@ -1,6 +1,6 @@
 # Sonara SDK for TypeScript and JavaScript
 
-The TypeScript and JavaScript SDK for [Sonara](../../README.md). It has no runtime dependencies.
+The TypeScript and JavaScript SDK for [Sonara](https://github.com/Open-Sonara/Sonara). It has no runtime dependencies.
 
 | Import | Runs in | What it is for |
 |--------|---------|----------------|
@@ -23,7 +23,7 @@ try {
 }
 ```
 
-Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](../../docs/DEVELOPERS.md). Don't put API keys in public web pages. For public pages, use the public profile and widget endpoints.
+Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/DEVELOPERS.md). Don't put API keys in public web pages. For public pages, use the public profile and widget endpoints.
 
 ## Events
 
@@ -74,9 +74,9 @@ await sonara.stop();
 ## Development
 
 ```bash
-cd sdk/typescript
+cd typescript
 npm install
 npm test          # compiles to dist/ and runs node --test
 ```
 
-The protocol and manifest are documented in [docs/MODULES.md](../../docs/MODULES.md) and [docs/SDK.md](../../docs/SDK.md). Licensed under AGPL-3.0-or-later, like Sonara.
+The protocol and manifest are documented in [docs/MODULES.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/MODULES.md) and [docs/SDK.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/SDK.md). Licensed under AGPL-3.0-or-later, like Sonara.

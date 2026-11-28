@@ -20,7 +20,14 @@ export const CAPABILITIES = [
   "discovery_provider", "metadata_provider", "external_service", "music_video_provider", "recognition_provider",
   "acquisition_provider", "library_scanner", "filesystem_integration", "storage_integration",
   "notification_integration", "automation_integration", "ui_extension", "audio_analysis", "recommendation_engine",
-  "export_provider", "theme",
+  "export_provider", "theme", "authentication_integration",
+] as const;
+
+export const UNSUPPORTED_CAPABILITIES = ["authentication_integration"] as const;
+
+export const FRONTEND_KEYS = [
+  "sidebar", "settings_panels", "dashboard_cards", "context_actions", "page_actions", "import_providers",
+  "discovery_sections", "metadata_fields", "rewind_cards", "right_panels", "themes",
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number];
@@ -112,8 +119,12 @@ export function checkManifest(manifest: Manifest): string[] {
     if (!(PERMISSIONS as readonly string[]).includes(permission)) problems.push(`permissions: unknown ${permission}`);
   for (const event of manifest.events ?? [])
     if (!(EVENTS as readonly string[]).includes(event)) problems.push(`events: unknown ${event}`);
-  for (const capability of manifest.capabilities ?? [])
+  for (const capability of manifest.capabilities ?? []) {
     if (!(CAPABILITIES as readonly string[]).includes(capability)) problems.push(`capabilities: unknown ${capability}`);
+    else if ((UNSUPPORTED_CAPABILITIES as readonly string[]).includes(capability)) problems.push(`capabilities: ${capability} isn't available to modules`);
+  }
+  for (const key of Object.keys(manifest.frontend ?? {}))
+    if (!(FRONTEND_KEYS as readonly string[]).includes(key)) problems.push(`frontend: unknown ${key}`);
   if (manifest.events?.length && !manifest.permissions?.includes("events:subscribe"))
     problems.push("events need the events:subscribe permission");
   return problems;

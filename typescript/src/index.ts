@@ -14,7 +14,7 @@ export { SonaraAPIError, SonaraClient, apiRoot, query } from "./client.js";
 export type { ClientOptions, Json, Page, Params, Track } from "./client.js";
 export { EventParser, events } from "./events.js";
 export type { EventOptions, SonaraEvent } from "./events.js";
-export { CAPABILITIES, EVENTS, PERMISSIONS, checkManifest } from "./manifest.js";
+export { CAPABILITIES, EVENTS, FRONTEND_KEYS, PERMISSIONS, UNSUPPORTED_CAPABILITIES, checkManifest } from "./manifest.js";
 export type { Capability, ConfigField, EventType, Frontend, Manifest, Permission } from "./manifest.js";
 export * as ui from "./ui.js";
 
