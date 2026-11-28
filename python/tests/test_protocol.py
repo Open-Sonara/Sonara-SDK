@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from sonara_sdk import sign, ui
+from sonara_sdk import manifest, sign, ui
 from sonara_sdk.manifest import CAPABILITIES, EVENTS, FRONTEND_KEYS, PERMISSIONS, UNSUPPORTED_CAPABILITIES
 
 PROTOCOL = json.loads((Path(__file__).resolve().parents[2] / "protocol" / "module-protocol-v1.json").read_text("utf-8"))
@@ -18,15 +18,37 @@ def test_vocabularies() -> None:
     assert set(PROTOCOL["capabilities"]) == CAPABILITIES
     assert {c for c, v in PROTOCOL["capabilities"].items() if not v["supported"]} == UNSUPPORTED_CAPABILITIES
     assert list(PROTOCOL["frontend_keys"]) == list(FRONTEND_KEYS)
+    assert list(PROTOCOL["runtimes"]) == list(manifest.RUNTIMES)
+
+
+def test_slots_markers_and_components() -> None:
+    assert {name: (v["context"], v["needs"]) for name, v in PROTOCOL["slots"].items()} == manifest.SLOTS
+    markers = PROTOCOL["markers"]
+    assert list(markers["kinds"]) == list(manifest.MARKER_KINDS)
+    assert (markers["max_markers"], markers["max_ranges"]) == (manifest.MAX_MARKERS, manifest.MAX_RANGES)
+    components = PROTOCOL["components"]
+    assert components["needs"] == "ui:custom_code"
+    assert list(components["targets"]) == list(manifest.COMPONENT_TARGETS)
+    assert list(components["capabilities"]) == list(manifest.COMPONENT_CAPABILITIES)
+    assert set(components["listening_capabilities"]) == manifest.LISTENING_CAPABILITIES
+    assert sorted(components["asset_types"]) == sorted(manifest.ASSET_TYPES)
+    assert (components["max_files"], components["max_file_bytes"], components["max_total_bytes"]) == (
+        manifest.MAX_ASSET_FILES, manifest.MAX_ASSET_BYTES, manifest.MAX_ASSETS_TOTAL)  # fmt: skip
 
 
 def test_block_helpers_cover_every_block_type() -> None:
     made = [ui.heading("h"), ui.text("t"), ui.stats(("a", "1")), ui.list_(ui.item("x")), ui.table(["a"], [["1"]]),
-            ui.tracks("t1"), ui.badge("b"), ui.link("l", "/x"), ui.button("b", "go"), ui.divider()]  # fmt: skip
+            ui.tracks("t1"), ui.badge("b"), ui.link("l", "/x"), ui.button("b", "go"), ui.divider(), ui.chips("FLAC"),
+            ui.properties(("Label", "Columbia")), ui.progress("Scanned", 42), ui.callout("Heads up"),
+            ui.albums("a1"), ui.artists("r1"), ui.input_("note", "Save"),
+            ui.columns([ui.heading("Left")], [ui.text("Right")])]  # fmt: skip
     assert [b["type"] for b in made] == PROTOCOL["block_types"]
     assert set(PROTOCOL["badge_tones"]) == {"neutral", "good", "warning", "bad"}
+    answer = ui.markers([ui.marker(1, "m", kind) for kind in PROTOCOL["markers"]["kinds"]], [ui.range_(0, 1, "r")])
+    assert [m["kind"] for m in answer["markers"]] == PROTOCOL["markers"]["kinds"]
 
 
 def test_signature_vector() -> None:
+    assert "query string" in PROTOCOL["signature"]["path"]
     v = PROTOCOL["signature"]["vector"]
     assert sign(v["secret"], v["timestamp"], v["method"], v["path"], v["body"].encode()) == v["signature"]

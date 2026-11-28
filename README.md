@@ -5,7 +5,7 @@ The official software development kits for [Sonara](https://github.com/Open-Sona
 | Folder | What it is |
 |--------|------------|
 | [python/](python) | `sonara-sdk` for Python 3.11+: API client, events, module toolkit, UI blocks, manifest checks, JSON logging, test harness, mock server, and the `sonara-registry` tool for module directories |
-| [typescript/](typescript) | `sonara-sdk` for Node 20+ (the API client and events also work in browsers): the same pieces, with no runtime dependencies |
+| [typescript/](typescript) | `sonara-sdk` for Node 20+ (the API client and events also work in browsers): the same pieces, with no runtime dependencies, plus the bridge that custom components use to talk to Sonara (`sonara-sdk/component`, or `component.js` as a classic script) |
 | [protocol/](protocol) | `module-protocol-v1.json`, a machine-readable description of the module protocol, copied from Sonara. Both SDKs test their constants against it. |
 
 Modules built with the SDKs, including Listening Journal, the complete example to start from, are in [Open-Sonara/Sonara-Modules](https://github.com/Open-Sonara/Sonara-Modules).

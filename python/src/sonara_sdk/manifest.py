@@ -1,22 +1,24 @@
 """Building and checking module manifests before registering them with Sonara.
 
 The server validates manifests strictly (``POST /api/v1/modules/validate`` gives the full report); :meth:`check`
-catches the common mistakes offline.
+catches the common mistakes offline. :func:`assets_from_folder` builds the ``assets`` section for custom
+components from a local folder.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 ID = re.compile(r"^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$")
 SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
-               "recognition:audio", "users:read"}  # fmt: skip
+               "recognition:audio", "users:read", "ui:custom_code"}  # fmt: skip
 CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
                 "recognition_provider", "acquisition_provider", "library_scanner", "filesystem_integration",
                 "storage_integration", "notification_integration", "automation_integration", "ui_extension",
@@ -25,12 +27,49 @@ CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "
 UNSUPPORTED_CAPABILITIES = {"authentication_integration"}
 FRONTEND_KEYS = ("sidebar", "settings_panels", "dashboard_cards", "context_actions", "page_actions",
                  "import_providers", "discovery_sections", "metadata_fields", "rewind_cards", "right_panels",
-                 "themes")  # fmt: skip
+                 "themes", "slots", "seek_bar_markers", "components")  # fmt: skip
 EVENTS = {"track.discovered", "track.imported", "track.identification_requested", "track.metadata_updated",
           "track.analysis_completed", "track.duplicate_detected", "playlist.created", "playlist.updated",
           "playlist.sync_completed", "playback.started", "playback.completed", "discovery.requested",
           "library.scan_requested", "library.scan_completed", "download.requested", "download.completed",
           "rewind.generated", "user.created", "system.started"}  # fmt: skip
+# static: no service at all, only interface items, custom components and their files.
+RUNTIMES = ("container", "remote", "static")
+# The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.
+SLOTS: dict[str, tuple[str | None, str | None]] = {
+    "home.top": (None, None), "home.bottom": (None, None), "library.top": (None, None), "search.top": (None, None),
+    "stats.top": (None, None), "stats.bottom": (None, None), "queue.top": (None, None),
+    "album.header": ("album_id", "library:read"), "album.footer": ("album_id", "library:read"),
+    "artist.header": ("artist_id", "library:read"), "artist.footer": ("artist_id", "library:read"),
+    "playlist.header": ("playlist_id", "playlists:read"), "playlist.footer": ("playlist_id", "playlists:read"),
+    "track.details": ("track_id", "library:read"),
+    "now_playing.top": ("track_id", "playback:read"), "now_playing.bottom": ("track_id", "playback:read"),
+    "player.extra": ("track_id", "playback:read"), "full_screen.bottom": ("track_id", "playback:read"),
+}  # fmt: skip
+MARKER_KINDS = ("chapter", "cue", "highlight")
+MAX_MARKERS, MAX_RANGES = 100, 50
+# Custom components (ui:custom_code): where they appear and what they may ask the web app for.
+COMPONENT_TARGETS = ("embed", "seek_bar", "visualizer", "artwork", "background")
+COMPONENT_CAPABILITIES = ("playback.state", "playback.control", "track.waveform", "audio.spectrum", "navigate",
+                          "module.actions", "storage")  # fmt: skip
+LISTENING_CAPABILITIES = frozenset({"playback.state", "track.waveform", "audio.spectrum"})
+# Component files: the types Sonara accepts (with the content type it serves them with) and the limits.
+ASSET_TYPES = {".css": "text/css; charset=utf-8", ".gif": "image/gif", ".html": "text/html; charset=utf-8",
+               ".jpeg": "image/jpeg", ".jpg": "image/jpeg", ".js": "text/javascript; charset=utf-8",
+               ".json": "application/json", ".mjs": "text/javascript; charset=utf-8", ".png": "image/png",
+               ".svg": "image/svg+xml", ".txt": "text/plain; charset=utf-8", ".wasm": "application/wasm",
+               ".webp": "image/webp", ".woff2": "font/woff2"}  # fmt: skip
+MAX_ASSET_FILES, MAX_ASSET_BYTES, MAX_ASSETS_TOTAL = 30, 2 * 1024 * 1024, 5 * 1024 * 1024
+ASSET_PATH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,80}){0,3}$")
+ASSET_BASE_URL = re.compile(r"^https://[^\s?#]{4,400}/$")
+# Items with content (a source or a component), and what a static module can't have (Sonara would call it).
+CONTENT_GROUPS = ("sidebar", "dashboard_cards", "discovery_sections", "rewind_cards", "right_panels", "slots")
+SERVICE_GROUPS = ("context_actions", "page_actions", "import_providers", "seek_bar_markers", "settings_panels")
+
+
+def asset_type(path: str) -> str | None:
+    """The content type Sonara serves a component file with, or None for a type it refuses."""
+    return ASSET_TYPES.get(PurePosixPath(path).suffix.lower())
 
 
 @dataclass
@@ -38,7 +77,7 @@ class Manifest:
     id: str
     name: str
     version: str
-    entrypoint: str
+    entrypoint: str | None = None  # every runtime but static
     description: str = ""
     author: str = ""
     license: str = ""
@@ -57,6 +96,7 @@ class Manifest:
     maximum_sonara_version: str | None = None
     network: dict[str, Any] = field(default_factory=dict)
     hooks: dict[str, Any] = field(default_factory=dict)
+    assets: dict[str, Any] | None = None  # {base_url?, files: [{path, sha256}]}; see assets_from_folder()
 
     @classmethod
     def load(cls, path: str | Path) -> Manifest:
@@ -79,10 +119,12 @@ class Manifest:
             problems.append("id: use a reverse-DNS style id such as community.example.scanner")
         if not SEMVER.fullmatch(self.version):
             problems.append("version: use 1.2.3")
-        if self.runtime not in ("container", "remote"):
-            problems.append("runtime: container or remote")
-        if not re.fullmatch(r"https?://\S+", self.entrypoint):
-            problems.append("entrypoint: an http(s) address")
+        if self.runtime not in RUNTIMES:
+            problems.append("runtime: container, remote or static")
+        if self.runtime == "static":
+            problems += self._static_problems()
+        elif not self.entrypoint or not re.fullmatch(r"https?://\S+", self.entrypoint):
+            problems.append("entrypoint: an http(s) address (only static modules have none)")
         problems += [f"permissions: unknown {p}" for p in self.permissions if p not in PERMISSIONS]
         problems += [f"events: unknown {e}" for e in self.events if e not in EVENTS]
         problems += [f"capabilities: unknown {c}" for c in self.capabilities if c not in CAPABILITIES]
@@ -91,4 +133,150 @@ class Manifest:
         problems += [f"frontend: unknown {k}" for k in self.frontend if k not in FRONTEND_KEYS]
         if self.events and "events:subscribe" not in self.permissions:
             problems.append("events need the events:subscribe permission")
+        return problems + self._ui_problems() + self._assets_problems()
+
+    def _items(self, group: str) -> list[dict[str, Any]]:
+        return [i for i in self.frontend.get(group) or [] if isinstance(i, dict)]
+
+    def _static_problems(self) -> list[str]:
+        """A static module has no service: nothing may need Sonara to call it."""
+        used = [name for name, value in (("entrypoint", self.entrypoint), ("events", self.events),
+                                         ("provider", self.provider), ("config_schema", self.config_schema),
+                                         *((f"frontend.{g}", self.frontend.get(g)) for g in SERVICE_GROUPS)) if value]  # fmt: skip
+        used += [f"{i.get('id')} (source)" for g in CONTENT_GROUPS for i in self._items(g) if i.get("source")]
+        problems = [f"a static module has no service, so it can't have: {', '.join(used)}"] if used else []
+        if set(self.permissions) - {"ui:custom_code"}:
+            problems.append("a static module can only ask for ui:custom_code")
+        if self.assets is not None and not self.assets.get("base_url"):
+            problems.append("assets.base_url: a static module's files are downloaded from an https address")
         return problems
+
+    def _ui_problems(self) -> list[str]:
+        problems = []
+        components = self._items("components")
+        ids = [c.get("id") for c in components]
+        if len(set(ids)) != len(ids):
+            problems.append("frontend.components: an id is used twice")
+        if components and "ui:custom_code" not in self.permissions:
+            problems.append("custom components need the ui:custom_code permission")
+        if components and not self.assets:
+            problems.append("custom components need assets (the files to serve)")
+        files = {f.get("path") for f in (self.assets or {}).get("files") or [] if isinstance(f, dict)}
+        for component in components:
+            where, entry = f"frontend.components.{component.get('id')}", str(component.get("entry") or "")
+            if component.get("target") not in COMPONENT_TARGETS:
+                problems.append(f"{where}: target is one of {', '.join(COMPONENT_TARGETS)}")
+            if not entry.endswith(".html"):
+                problems.append(f"{where}: entry is an .html file")
+            elif self.assets and entry not in files:
+                problems.append(f"{where}: entry {entry} isn't in assets.files")
+            capabilities = component.get("capabilities") or []
+            problems += [f"{where}: unknown capability {c}" for c in capabilities if c not in COMPONENT_CAPABILITIES]
+            if "module.actions" in capabilities and not self.frontend.get("page_actions"):
+                problems.append(f"{where}: module.actions needs frontend.page_actions")
+        embeds = {c.get("id") for c in components if c.get("target") == "embed"}
+        for group in CONTENT_GROUPS:
+            for item in self._items(group):
+                where, shown = f"frontend.{group}.{item.get('id')}", item.get("component")
+                if bool(item.get("source")) == bool(shown):
+                    problems.append(f"{where}: give either source (declarative content) or component")
+                elif shown and shown not in embeds:
+                    problems.append(f"{where}: component {shown!r} isn't an embed component of this module")
+        for slot in self._items("slots"):
+            name = slot.get("slot")
+            if name not in SLOTS:
+                problems.append(f"frontend.slots.{slot.get('id')}: unknown slot {name!r}")
+            elif (needs := SLOTS[name][1]) and needs not in self.permissions:
+                problems.append(f"frontend.slots.{slot.get('id')}: the {name} slot needs the {needs} permission")
+        markers = self._items("seek_bar_markers")
+        if markers and "playback:read" not in self.permissions:
+            problems.append("frontend.seek_bar_markers needs the playback:read permission")
+        problems += [f"frontend.seek_bar_markers.{m.get('id')}: source is required" for m in markers
+                     if not m.get("source")]  # fmt: skip
+        return problems
+
+    def _assets_problems(self) -> list[str]:
+        if self.assets is None:
+            return []
+        base_url, files = self.assets.get("base_url"), self.assets.get("files")
+        problems = []
+        if base_url is not None and not ASSET_BASE_URL.fullmatch(str(base_url)):
+            problems.append("assets.base_url: an https:// address ending in /")
+        if not isinstance(files, list) or not files:
+            return [*problems, "assets.files: list at least one file"]
+        if len(files) > MAX_ASSET_FILES:
+            problems.append(f"assets.files: at most {MAX_ASSET_FILES} files")
+        paths = [str(f.get("path")) if isinstance(f, dict) else "" for f in files]
+        for file, path in zip(files, paths, strict=True):
+            if not ASSET_PATH.fullmatch(path):
+                problems.append(f"assets.files: {path!r}: letters, digits, _ . - and up to four folders")
+            elif asset_type(path) is None:
+                problems.append(f"assets.files: {path}: file type not allowed")
+            if not isinstance(file, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(file.get("sha256"))):
+                problems.append(f"assets.files: {path}: sha256 is the file's SHA-256 in lower-case hex")
+        if len(set(paths)) != len(paths):
+            problems.append("assets.files: a file is listed twice")
+        return problems
+
+
+def _walk(root: Path, problems: list[str]) -> list[Path]:
+    """Every file under ``root``. Linked folders (symlinks, Windows junctions) are followed only while they stay
+    inside ``root``, and each folder is visited once, so a link that loops back can't recurse forever."""
+    seen: set[Path] = set()
+    stack, files = [root], []
+    while stack:
+        folder = stack.pop()
+        real = folder.resolve()
+        if not real.is_relative_to(root):
+            problems.append(f"{folder.relative_to(root).as_posix()}/: points outside the folder")
+            continue
+        if real in seen:
+            continue
+        seen.add(real)
+        for entry in folder.iterdir():
+            if entry.is_dir():
+                stack.append(entry)
+            elif entry.is_file():
+                files.append(entry)
+    return files
+
+
+def assets_from_folder(folder: str | Path, *, base_url: str | None = None) -> dict[str, Any]:
+    """The manifest's ``assets`` section for every file in ``folder``: ``{base_url?, files: [{path, sha256}]}``.
+
+    Without ``base_url``, Sonara downloads the files from the module (``Module(assets_dir=folder)`` serves them).
+    Raises ``ValueError`` for files Sonara would refuse: other types, names it doesn't accept, files outside the
+    folder (links), more than 30 files, files over 2 MB or more than 5 MB together.
+    """
+    root = Path(folder).resolve()
+    if not root.is_dir():
+        raise ValueError(f"{folder}: not a folder")
+    problems: list[str] = []
+    found = sorted((p.relative_to(root).as_posix(), p) for p in _walk(root, problems))
+    files: list[dict[str, str]] = []
+    total = 0
+    for path, file in found:
+        if not file.resolve().is_relative_to(root):
+            problems.append(f"{path}: points outside the folder")
+        elif not ASSET_PATH.fullmatch(path):
+            problems.append(f"{path}: use letters, digits, _ . - and up to four folders")
+        elif asset_type(path) is None:
+            problems.append(f"{path}: file type not allowed (one of {' '.join(ASSET_TYPES)})")
+        elif (size := file.stat().st_size) > MAX_ASSET_BYTES:
+            problems.append(f"{path}: larger than {MAX_ASSET_BYTES // (1024 * 1024)} MB")
+        else:
+            total += size
+            files.append({"path": path, "sha256": hashlib.sha256(file.read_bytes()).hexdigest()})
+    if len(files) > MAX_ASSET_FILES:
+        problems.append(f"more than {MAX_ASSET_FILES} files")
+    if total > MAX_ASSETS_TOTAL:
+        problems.append(f"larger than {MAX_ASSETS_TOTAL // (1024 * 1024)} MB together")
+    if not found:
+        problems.append(f"{folder}: no files")
+    if base_url is not None:
+        base_url = base_url if base_url.endswith("/") else base_url + "/"
+        if not ASSET_BASE_URL.fullmatch(base_url):
+            problems.append("base_url: an https:// address")
+    if problems:
+        raise ValueError("; ".join(problems))
+    return ({"base_url": base_url} if base_url else {}) | {"files": files}

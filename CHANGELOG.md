@@ -6,12 +6,24 @@ All notable changes to the Sonara SDKs. The format follows [Keep a Changelog](ht
 
 ### Added
 - The `recognition:audio` permission: recognition modules granted it receive an MP3 clip with each request (`source: "library"` or `"microphone"`). Python `Request.audio()` and TypeScript `audioClip(request)` decode it.
+- **Customize everything (Sonara Phase 26):**
+  - Protocol synced: the `ui:custom_code` permission, the `slots`, `seek_bar_markers` and `components` interface keys, the `static` runtime, the manifest's `assets` section, and eight new blocks. The protocol tests also cover slots, markers, component targets and capabilities, asset types and limits, and runtimes.
+  - **Slots and markers:** slot and marker requests carry their context as query parameters (`?album_id=…`, `?track_id=…`), available as `request.query`. Block helpers `chips`, `properties`, `progress`, `callout`, `albums`, `artists`, `input` (Python `input_`) and `columns`, and `marker`, `range` (Python `range_`) and `markers` for a markers answer.
+  - **Custom components:** `Manifest.check()` / `checkManifest` require `ui:custom_code` and `assets` for components, check each `entry` against the asset files, and know the targets, capabilities and slots. `assets_from_folder` / `assetsFromFolder` builds the `assets` section from a folder (SHA-256 per file, optional `base_url`) and refuses file types and sizes Sonara refuses. `Module(assets_dir=…)` / `new Module(id, { assetsDir })` serves the files at the signed `GET /sonara/v1/assets/<path>`, with no path traversal and no links out of the folder.
+  - **Static modules:** the checks accept `runtime: "static"` without an entrypoint, and refuse static modules with events, a provider, settings, actions, settings panels, markers, `source` items or permissions other than `ui:custom_code`. The manifest can carry `assets`.
+  - **Raw answers:** Python `Module.handle_raw()` and TypeScript `handleRaw()` return any body with its headers. The built-in servers use them, so they can send files. `handle()` stays JSON-only. Python `Module.server()` returns the HTTP server without starting it.
+  - **TypeScript `sonara-sdk/component`:** `connect(handlers)` is the bridge between a custom component and Sonara. It covers `ready`, the handlers by message type, requests with ids and a 10-second timeout, and shortcuts for playback, navigation, page actions and storage, with types for every message. `component.js` is the same helper as a classic script (`window.SonaraComponent.connect`).
+  - Test harnesses: `ui(source, query=…)` and `asset(path)`.
 
 ### Changed
 - **License:** the SDKs are now MIT (previously AGPL-3.0-or-later), so modules and tools built with them can use any license.
 - Moved out of the Sonara repository into its own repository: `python/`, `typescript/` and `protocol/`. The example module moved to [Open-Sonara/Sonara-Modules](https://github.com/Open-Sonara/Sonara-Modules).
 - Both SDKs test their permission, event, capability, interface-key and block-type lists, and the request signature, against `protocol/module-protocol-v1.json`. `scripts/sync_protocol.py` refreshes that file from Sonara.
 - The Python SDK checks capabilities in `Manifest.check()`, and exports `CAPABILITIES` and `FRONTEND_KEYS`. The TypeScript SDK exports `FRONTEND_KEYS`.
+- `entrypoint` is optional in both manifest types, since static modules have none. In TypeScript, `ModuleRequest` has a `query` field, block helpers return `InnerBlock` (every block but `columns`), and `audioClip` accepts any object with a `body`.
+
+### Fixed
+- **Request signatures cover the query string.** Sonara signs the path with its query string, but both SDKs (and their HTTP servers) dropped the query before checking, so slot and marker requests would have failed with 401. They now verify the full path and route on the path without the query.
 
 ## [1.0.0] - 2026-11-28
 

@@ -8,18 +8,24 @@
  * const module = new Module("community.example.hello");
  * module.on("track.discovered", (event) => console.log("new track", event.payload.track_id));
  * module.ui("/cards/status", () => ui.page("Hello", [ui.text("Running")]));
- * module.serve(8080); // or call module.handle() from any HTTP framework
+ * module.serve(8080); // or call module.handle() (JSON) or module.handleRaw() from any HTTP framework
  * ```
  *
- * Every request from Sonara is signed: `X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")`.
+ * Every request from Sonara is signed: `X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")`,
+ * where `<path>` includes the query string (slot and marker requests carry `?album_id=…`, `?track_id=…`).
  * `handle()` refuses unsigned, stale (older than five minutes) or tampered requests with 401. The secret and API key
  * arrive with `POST /sonara/v1/activate` (or come from SONARA_MODULE_SECRET, SONARA_API_KEY and SONARA_API_URL).
+ * With `assetsDir` set, `handleRaw()` and `serve()` answer `GET /sonara/v1/assets/<path>` with the custom
+ * components' files (for manifests without `assets.base_url`).
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer, type Server } from "node:http";
 
+import { readAsset } from "./assets.js";
 import { SonaraClient } from "./client.js";
+
+export { assetsFromFolder, readAsset } from "./assets.js";
 
 export const PREFIX = "/sonara/v1";
 export const MAX_SKEW_S = 300;
@@ -31,7 +37,10 @@ export function sign(secret: string, timestamp: string, method: string, path: st
   return `sha256=${mac.digest("hex")}`;
 }
 
-/** True when the request carries a valid, recent Sonara signature. */
+/**
+ * True when the request carries a valid, recent Sonara signature. `path` is the request path as received, query
+ * string included (`/sonara/v1/ui/slots/facts?album_id=…`).
+ */
 export function verify(
   secret: string,
   headers: Record<string, string | string[] | undefined>,
@@ -48,6 +57,12 @@ export function verify(
   const expected = Buffer.from(sign(secret, timestamp, method, path, body));
   const given = Buffer.from(signature);
   return expected.length === given.length && timingSafeEqual(expected, given);
+}
+
+/** The path and the query string (without its `?`). */
+function splitPath(path: string): [string, string] {
+  const at = path.indexOf("?");
+  return at < 0 ? [path, ""] : [path.slice(0, at), path.slice(at + 1)];
 }
 
 function lowerHeaders(headers: Record<string, string | string[] | undefined>): Record<string, string> {
@@ -75,7 +90,10 @@ export interface HookEvent {
 
 export interface ModuleRequest {
   method: string;
+  /** The route after `/sonara/v1`, without the query string (`/ui/slots/facts`). */
   path: string;
+  /** The query string's parameters: a slot's context (`album_id`, `track_id`…), a marker request's `track_id`. */
+  query: Record<string, string>;
   body: Record<string, unknown>;
   userId: string | null;
   headers: Record<string, string>;
@@ -86,7 +104,7 @@ export interface ModuleRequest {
  * only to modules granted `recognition:audio`: about 15 seconds of a library track (`source: "library"`) or a
  * microphone recording (`source: "microphone"`).
  */
-export function audioClip(request: ModuleRequest, maxBytes = 4_000_000): Uint8Array | undefined {
+export function audioClip(request: Pick<ModuleRequest, "body">, maxBytes = 4_000_000): Uint8Array | undefined {
   const clip = request.body.audio as { format?: unknown; data?: unknown } | undefined;
   if (!clip || typeof clip !== "object" || clip.format !== "mp3" || typeof clip.data !== "string") return undefined;
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clip.data)) return undefined;
@@ -99,6 +117,19 @@ export interface ModuleResponse {
   body: unknown;
 }
 
+/** What `handleRaw()` answers: any body, with its headers (`Content-Type`). */
+export interface RawResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: Uint8Array;
+}
+
+const json = (status: number, body: unknown): RawResponse => ({
+  status,
+  headers: { "Content-Type": "application/json" },
+  body: new TextEncoder().encode(JSON.stringify(body)),
+});
+
 type Awaitable<T> = T | Promise<T>;
 export type Handler = (request: ModuleRequest) => Awaitable<unknown>;
 
@@ -109,6 +140,8 @@ export interface ModuleOptions {
   version?: string;
   /** Served at `GET /manifest.json` (unsigned), so administrators can register the module by its address. */
   manifest?: Record<string, unknown> | object;
+  /** A folder of custom component files, served at `GET /sonara/v1/assets/<path>` by `handleRaw()` and `serve()`. */
+  assetsDir?: string | null;
 }
 
 export class Module {
@@ -118,6 +151,7 @@ export class Module {
   apiUrl: string | null;
   version: string;
   manifest: object | undefined;
+  assetsDir: string | null;
   config: Record<string, unknown> = {};
   readonly state: Record<string, unknown> = {};
   private readonly hooks = new Map<string, ((event: HookEvent) => Awaitable<unknown>)[]>();
@@ -137,6 +171,7 @@ export class Module {
     this.apiUrl = options.apiUrl === undefined ? (env["SONARA_API_URL"] ?? null) : options.apiUrl;
     this.version = options.version ?? "1.0.0";
     this.manifest = options.manifest;
+    this.assetsDir = options.assetsDir ?? null;
   }
 
   // --- registration ----------------------------------------------------------------------------------------
@@ -190,12 +225,13 @@ export class Module {
   }
 
   // --- the protocol ----------------------------------------------------------------------------------------
-  /** Process one HTTP request from Sonara. */
+  /** Process one HTTP request from Sonara. `path` is the request path as received, with its query string: the signature covers it. */
   async handle(method: string, path: string, headers: Record<string, string | string[] | undefined>, body: Uint8Array | string): Promise<ModuleResponse> {
     method = method.toUpperCase();
-    if (path === "/manifest.json" && method === "GET" && this.manifest) return { status: 200, body: this.manifest };
-    if (!path.startsWith(PREFIX)) return { status: 404, body: { error: "not found" } };
-    const route = path.slice(PREFIX.length);
+    const [target, search] = splitPath(path);
+    if (target === "/manifest.json" && method === "GET" && this.manifest) return { status: 200, body: this.manifest };
+    if (!target.startsWith(PREFIX)) return { status: 404, body: { error: "not found" } };
+    const route = target.slice(PREFIX.length);
     const firstActivation = route === "/activate" && this.secret === null;
     if (!firstActivation && (this.secret === null || !verify(this.secret, headers, method, path, body))) {
       return { status: 401, body: { error: "bad signature" } };
@@ -213,6 +249,7 @@ export class Module {
     const request: ModuleRequest = {
       method,
       path: route,
+      query: Object.fromEntries(new URLSearchParams(search)),
       body: data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : {},
       userId: lower["x-sonara-user"] ?? null,
       headers: lower,
@@ -225,6 +262,23 @@ export class Module {
       console.error(JSON.stringify({ level: "error", message: "module handler failed", path: route, error: String(error) }));
       return { status: 500, body: { error: String(error instanceof Error ? error.message : error).slice(0, 300) } };
     }
+  }
+
+  /**
+   * Like `handle()`, for any HTTP server: the status, headers and body bytes. It also answers
+   * `GET /sonara/v1/assets/<path>` (signed) with the bytes of that file in `assetsDir`: Sonara downloads custom
+   * component files this way when the manifest's `assets` has no `base_url`.
+   */
+  async handleRaw(method: string, path: string, headers: Record<string, string | string[] | undefined>, body: Uint8Array | string): Promise<RawResponse> {
+    const [target] = splitPath(path);
+    const prefix = `${PREFIX}/assets/`;
+    if (this.assetsDir !== null && method.toUpperCase() === "GET" && target.startsWith(prefix)) {
+      if (this.secret === null || !verify(this.secret, headers, method, path, body)) return json(401, { error: "bad signature" });
+      const file = await readAsset(this.assetsDir, target.slice(prefix.length));
+      return file ? { status: 200, headers: { "Content-Type": file.contentType }, body: file.body } : json(404, { error: "no such file" });
+    }
+    const { status, body: data } = await this.handle(method, path, headers, body);
+    return json(status, data);
   }
 
   private async route(request: ModuleRequest): Promise<ModuleResponse> {
@@ -289,11 +343,9 @@ export class Module {
         if (size <= 2_000_000) chunks.push(chunk);
       });
       req.on("end", () => {
-        const path = (req.url ?? "/").split("?")[0] ?? "/";
-        this.handle(req.method ?? "GET", path, req.headers, Buffer.concat(chunks)).then(({ status, body }) => {
-          const raw = JSON.stringify(body);
-          res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(raw) });
-          res.end(raw);
+        this.handleRaw(req.method ?? "GET", req.url ?? "/", req.headers, Buffer.concat(chunks)).then(({ status, headers, body }) => {
+          res.writeHead(status, { ...headers, "Content-Length": body.byteLength });
+          res.end(body);
         });
       });
     });

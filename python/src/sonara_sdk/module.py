@@ -12,12 +12,14 @@
     def status(request):
         return ui.page("Hello", ui.stats(("Events", str(len(module.state["events"])))))
 
-    module.serve(port=8080)   # or plug module.handle() into any HTTP framework
+    module.serve(port=8080)   # or plug module.handle() (JSON) or module.handle_raw() into any HTTP framework
 
 With ``manifest=`` set, ``GET /manifest.json`` serves it (unsigned, like any public document), so administrators
-can register the module by its address: ``http://hello:8080/manifest.json``.
+can register the module by its address: ``http://hello:8080/manifest.json``. With ``assets_dir=`` set, the module
+serves its custom components' files at ``GET /sonara/v1/assets/<path>`` (for manifests without ``assets.base_url``).
 
-Every request from Sonara is signed: ``X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")``.
+Every request from Sonara is signed: ``X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")``,
+where ``<path>`` includes the query string (slot and marker requests carry ``?album_id=…``, ``?track_id=…``).
 :meth:`Module.handle` refuses unsigned, stale (older than five minutes) or tampered requests with 401. The secret
 and API key arrive with ``POST /sonara/v1/activate`` (or can be set from the environment).
 """
@@ -35,7 +37,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl
+
+from sonara_sdk.manifest import ASSET_PATH, asset_type
 
 logger = logging.getLogger("sonara_sdk.module")
 PREFIX = "/sonara/v1"
@@ -50,7 +56,8 @@ def sign(secret: str, timestamp: str, method: str, path: str, body: bytes) -> st
 def verify(
     secret: str, headers: dict[str, str], method: str, path: str, body: bytes, *, now: float | None = None
 ) -> bool:
-    """True when the request carries a valid, recent Sonara signature."""
+    """True when the request carries a valid, recent Sonara signature. ``path`` is the request path as received,
+    query string included (``/sonara/v1/ui/slots/facts?album_id=…``)."""
     lower = {k.lower(): v for k, v in headers.items()}
     timestamp, signature = lower.get("x-sonara-timestamp", ""), lower.get("x-sonara-signature", "")
     if not timestamp.isdigit() or not signature:
@@ -81,6 +88,7 @@ class Request:
     body: dict[str, Any]
     user_id: str | None
     headers: dict[str, str]
+    query: dict[str, str] = field(default_factory=dict)  # slot context (album_id, track_id…), markers' track_id
 
     def audio(self, *, max_bytes: int = 4_000_000) -> bytes | None:
         """The MP3 clip of a recognition request, or None.
@@ -114,6 +122,7 @@ class Module:
     config: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=lambda: {"events": []})
     manifest: dict[str, Any] | None = None
+    assets_dir: str | Path | None = None  # serves GET /sonara/v1/assets/<path> (see handle_raw)
     _hooks: dict[str, list[Callable[[HookEvent], Any]]] = field(default_factory=dict)
     _ui: dict[str, Handler] = field(default_factory=dict)
     _actions: dict[str, Handler] = field(default_factory=dict)
@@ -183,12 +192,16 @@ class Module:
         return SonaraClient(self.api_url, self.api_key)
 
     def handle(self, method: str, path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, Any]]:
-        """Process one HTTP request from Sonara and return ``(status, json)``."""
-        if path == "/manifest.json" and method.upper() == "GET" and self.manifest is not None:
+        """Process one HTTP request from Sonara and return ``(status, json)``.
+
+        ``path`` is the request path as received, with its query string: the signature covers it.
+        """
+        target, _, query = path.partition("?")
+        if target == "/manifest.json" and method.upper() == "GET" and self.manifest is not None:
             return 200, self.manifest
-        if not path.startswith(PREFIX):
+        if not target.startswith(PREFIX):
             return 404, {"error": "not found"}
-        route = path[len(PREFIX) :]
+        route = target[len(PREFIX) :]
         first_activation = route == "/activate" and self.secret is None
         if not first_activation and (self.secret is None or not verify(self.secret, headers, method, path, body)):
             return 401, {"error": "bad signature"}
@@ -198,7 +211,8 @@ class Module:
             return 400, {"error": "not JSON"}
         lower = {k.lower(): v for k, v in headers.items()}
         request = Request(method=method.upper(), path=route, body=data if isinstance(data, dict) else {},
-                          user_id=lower.get("x-sonara-user"), headers=lower)  # fmt: skip
+                          user_id=lower.get("x-sonara-user"), headers=lower,
+                          query=dict(parse_qsl(query, keep_blank_values=True)))  # fmt: skip
         try:
             return self._route(request)
         except NotFound as exc:
@@ -206,6 +220,34 @@ class Module:
         except Exception as exc:  # a handler failed: Sonara records it and retries hooks
             logger.exception("module handler failed", extra={"path": route})
             return 500, {"error": str(exc)[:300]}
+
+    def handle_raw(
+        self, method: str, path: str, headers: dict[str, str], body: bytes
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Like :meth:`handle`, for any HTTP server: ``(status, headers, body bytes)``.
+
+        It also answers ``GET /sonara/v1/assets/<path>`` (signed) with the bytes of that file in ``assets_dir``.
+        Sonara downloads custom component files this way when the manifest's ``assets`` has no ``base_url``.
+        """
+        target = path.partition("?")[0]
+        prefix = PREFIX + "/assets/"
+        if self.assets_dir is not None and method.upper() == "GET" and target.startswith(prefix):
+            if self.secret is None or not verify(self.secret, headers, method, path, body):
+                return _json(401, {"error": "bad signature"})
+            found = self._asset(target[len(prefix) :])
+            return (200, {"Content-Type": found[1]}, found[0]) if found else _json(404, {"error": "no such file"})
+        return _json(*self.handle(method, path, headers, body))
+
+    def _asset(self, path: str) -> tuple[bytes, str] | None:
+        """A file of ``assets_dir`` and its content type; None for names Sonara never asks for, or files outside."""
+        content_type = asset_type(path)
+        if self.assets_dir is None or content_type is None or not ASSET_PATH.fullmatch(path):
+            return None
+        root = Path(self.assets_dir).resolve()
+        file = (root / path).resolve()  # follows links: a link out of the folder ends up outside root
+        if not file.is_relative_to(root) or not file.is_file():
+            return None
+        return file.read_bytes(), content_type
 
     def _route(self, request: Request) -> tuple[int, dict[str, Any]]:
         route, body = request.path, request.body
@@ -253,16 +295,20 @@ class Module:
 
     def serve(self, host: str = "0.0.0.0", port: int = 8080) -> None:
         """Run a small threaded HTTP server (standard library only)."""
+        self.server(host, port).serve_forever()
+
+    def server(self, host: str = "0.0.0.0", port: int = 8080) -> ThreadingHTTPServer:
+        """The HTTP server :meth:`serve` runs, bound but not started (``serve_forever()`` starts it)."""
         module = self
 
         class _Handler(BaseHTTPRequestHandler):
             def _do(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(min(length, 2_000_000)) if length else b""
-                status, data = module.handle(self.command, self.path.split("?", 1)[0], dict(self.headers), body)
-                raw = json.dumps(data).encode()
+                status, headers, raw = module.handle_raw(self.command, self.path, dict(self.headers), body)
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                for name, value in headers.items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -272,7 +318,11 @@ class Module:
             def log_message(self, format: str, *args: Any) -> None:
                 logger.info("%s %s", self.command, self.path)
 
-        ThreadingHTTPServer((host, port), _Handler).serve_forever()
+        return ThreadingHTTPServer((host, port), _Handler)
+
+
+def _json(status: int, data: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
+    return status, {"Content-Type": "application/json"}, json.dumps(data).encode()
 
 
 def _plain(value: Any) -> dict[str, Any]:

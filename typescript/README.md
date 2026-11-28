@@ -5,7 +5,9 @@ The TypeScript and JavaScript SDK for [Sonara](https://github.com/Open-Sonara/So
 | Import | Runs in | What it is for |
 |--------|---------|----------------|
 | `sonara-sdk` | Node 20+ and browsers | `SonaraClient` (REST API, typed errors, retries), `events()` (server-sent events with resume), `ui` blocks, manifest types and `checkManifest` |
-| `sonara-sdk/module` | Node | `Module`: signature checks, hooks, health, declarative UI pages, context actions, provider and recognition operations (`audioClip(request)` for modules granted `recognition:audio`), and an HTTP server |
+| `sonara-sdk/module` | Node | `Module`: signature checks, hooks, health, declarative UI pages, slots, seek bar markers, context actions, provider and recognition operations (`audioClip(request)` for modules granted `recognition:audio`), custom component files (`assetsFromFolder`, `assetsDir`), and an HTTP server |
+| `sonara-sdk/component` | Browsers, inside a custom component's frame | `connect()`: the bridge between a custom component and Sonara, with types for every message |
+| `component.js` | Browsers, as a classic `<script>` | The same bridge with no build step: `window.SonaraComponent.connect(handlers)` |
 | `sonara-sdk/testing` | Node | `SonaraHarness`, which calls a module the way Sonara does, and `MockSonara`, an in-memory API server on localhost |
 | `sonara-sdk/log` | Node | JSON logging |
 
@@ -54,7 +56,63 @@ module.serve(8080);
 log.info("listening", { port: 8080 });
 ```
 
-Sonara signs every request it sends: `X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")`. `handle()` refuses requests that are unsigned, older than five minutes or changed in transit. The module's secret, service key and configuration arrive on activation. With `manifest` set, `GET /manifest.json` serves it, so an administrator can register the module by its address.
+Sonara signs every request it sends: `X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")`. `<path>` is the request path **with its query string** (`/sonara/v1/ui/slots/facts?album_id=…`), so if you call `handle()` from another web framework, pass it the raw path including the query. `handle()` refuses requests that are unsigned, older than five minutes or changed in transit. The module's secret, service key and configuration arrive on activation. With `manifest` set, `GET /manifest.json` serves it, so an administrator can register the module by its address.
+
+UI blocks: `heading`, `text`, `stats`, `list` (with `item`), `table`, `tracks`, `badge`, `link`, `button`, `divider`, `chips`, `properties`, `progress`, `callout`, `albums`, `artists`, `input` (a text field that runs a page action) and `columns` (two or three lists of blocks). See [User interface](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#user-interface).
+
+## Slots and seek bar markers
+
+A slot item puts content in one of the web app's places: Home, an album, artist or playlist page, track details, Now Playing, the player bar. Sonara asks for it with the place's context as a query parameter, which arrives in `request.query`:
+
+```ts
+// "slots": [{ "id": "pressings", "title": "Pressings", "slot": "album.header", "source": "/slots/pressings" }]
+module.ui("/slots/pressings", (request) =>
+  ui.page(null, [ui.properties(["Pressing", pressings.get(request.query.album_id ?? "") ?? "Unknown"]), ui.chips("Mono", ["Jazz", "/genres/jazz"])]),
+);
+
+// "seek_bar_markers": [{ "id": "chapters", "title": "Chapters", "source": "/markers/chapters" }]
+// request.query.track_id is the track being played
+module.ui("/markers/chapters", () => ui.markers([ui.marker(61000, "Verse 2", "chapter")], [ui.range(0, 4200, "Silence", "warning")]));
+```
+
+Album and track slots need `library:read`, playlist slots `playlists:read`, and Now Playing slots and markers `playback:read` (Sonara only asks for those for people who share their listening with modules). `checkManifest` knows the slots (`SLOTS`) and what each needs: see [Slots](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#slots).
+
+## Custom components and static modules
+
+Custom components are the module's own HTML, CSS and JavaScript, which Sonara shows in a sandbox. They need the `ui:custom_code` permission and an `assets` section listing every file with its SHA-256. `assetsFromFolder` (Node) builds it, and refuses what Sonara would refuse: other file types, odd names, links out of the folder, more than 30 files, files over 2 MB or more than 5 MB together.
+
+```ts
+import { Module, assetsFromFolder } from "sonara-sdk/module";
+
+manifest.assets = assetsFromFolder("assets"); // Sonara downloads the files from the module
+const module = new Module("community.example.bars", { manifest, assetsDir: "assets" });
+```
+
+Without `base_url`, Sonara downloads each file once with a signed `GET /sonara/v1/assets/<path>`, and a module with `assetsDir` answers with the file's bytes and content type. Unknown files, other types, paths that leave the folder and links out of it get 404. `serve()` and `handleRaw()` send these non-JSON answers; `handle()` stays JSON-only.
+
+A module that only changes the interface can be **static**: `runtime: "static"`, no `entrypoint` and no service. Its files come from `assetsFromFolder("assets", { baseUrl: "https://example.org/bars/v1.0.0/" })`. `checkManifest` refuses static modules with events, a provider, settings, actions, settings panels, markers, `source` items or permissions other than `ui:custom_code`. It also checks components: `ui:custom_code`, `assets`, an `entry` among the asset files, known targets and capabilities. See [Custom components](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#custom-components).
+
+### The bridge
+
+Inside the component's frame, `sonara-sdk/component` talks to Sonara. It has no dependencies and uses no Node APIs:
+
+```ts
+import { connect } from "sonara-sdk/component";
+
+const sonara = connect({
+  init: ({ theme, reduced_motion }) => setup(theme.tokens, reduced_motion),
+  playback: ({ track, position_ms, playing }) => draw(track, position_ms, playing), // playback.state
+  waveform: ({ track_id, bars }) => setBars(track_id, bars),                       // track.waveform
+  pointer: ({ position_ms }) => hover(position_ms),                                 // seek bars
+});
+await sonara.playback.seek(30_000);          // playback.control
+await sonara.storage.set("style", "mirror"); // storage
+sonara.resize(240);                          // embeds
+```
+
+`connect(handlers)` sends `ready`, then calls a handler for each message from Sonara (`init`, `theme`, `context`, `playback`, `waveform`, `spectrum`, `pointer`) with the whole message. Messages are flat objects with `sonara: 1` and a `type`, as in [The bridge](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#the-bridge), and only messages from the parent frame count. It returns `request(method, params)` and the shortcuts `playback.{play, pause, toggle, next, previous, seek}`, `navigate(path)`, `runAction(action, value?)` and `storage.{get, set, remove}`. Requests reject with a `BridgeError` whose `code` is Sonara's error code, `timeout` (after 10 s) or `closed`.
+
+For components without a build step, `component.js` at the root of this package is the same helper as a classic script. Copy it into your assets, load it with `<script src="component.js"></script>` before your own script, and call `window.SonaraComponent.connect(handlers)`. `dist/src/component.js` has no imports either, so it also works as `<script type="module">` when copied next to your files.
 
 ## Testing
 
@@ -64,6 +122,8 @@ import { MockSonara, SonaraHarness } from "sonara-sdk/testing";
 const harness = await SonaraHarness.create(module, { greeting: "Hi" });
 await harness.hook("track.discovered", { track_id: "t1" });
 const page = await harness.ui("/cards/status");
+const facts = await harness.ui("/slots/pressings", undefined, { album_id: "a1" }); // the query is signed with the path
+const file = await harness.asset("index.html");                                    // { status, headers, body } from assetsDir
 
 const sonara = await MockSonara.start();
 sonara.tracks.push({ id: "t1", title: "Song", artists: [{ name: "A" }] });

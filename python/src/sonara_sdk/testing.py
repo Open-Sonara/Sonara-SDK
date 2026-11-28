@@ -5,6 +5,8 @@ from sonara_sdk.testing import SonaraHarness, MockSonara
 harness = SonaraHarness(module)            # activates it with a secret and a fake key
 harness.hook("track.discovered", {"track_id": "t1"})
 page = harness.ui("/cards/status")
+facts = harness.ui("/slots/facts", query={"album_id": "a1"})   # slot and marker requests carry their context
+status, headers, data = harness.asset("index.html")           # a file of Module(assets_dir=…)
 
 with MockSonara() as sonara:               # a real HTTP server on localhost
     sonara.tracks.append({"id": "t1", "title": "Song", "artists": [{"name": "A"}]})
@@ -20,6 +22,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self
+from urllib.parse import urlencode
 
 from sonara_sdk.module import PREFIX, Module, sign
 
@@ -37,8 +40,14 @@ class SonaraHarness:
         assert status == 200, "activation failed"
 
     def call(self, method: str, route: str, body: dict[str, Any] | None = None, *, signed: bool = True,
-             user_id: str | None = None) -> tuple[int, dict[str, Any]]:  # fmt: skip
-        path = PREFIX + route
+             user_id: str | None = None, query: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:  # fmt: skip
+        path, headers, raw = self._signed(method, route, body, signed=signed, user_id=user_id, query=query)
+        return self.module.handle(method, path, headers, raw)
+
+    def _signed(self, method: str, route: str, body: dict[str, Any] | None, *, signed: bool = True,
+                user_id: str | None = None, query: dict[str, str] | None = None) -> tuple[str, dict[str, str], bytes]:  # fmt: skip
+        """The path (query string included), headers and body of a request as Sonara sends it."""
+        path = PREFIX + route + ("?" + urlencode(query) if query else "")
         raw = json.dumps(body).encode() if body is not None else b""
         timestamp = str(int(time.time()))
         headers = {"X-Sonara-Module": self.module.id, "X-Sonara-Timestamp": timestamp}
@@ -46,7 +55,7 @@ class SonaraHarness:
             headers["X-Sonara-Signature"] = sign(self.secret, timestamp, method, path, raw)
         if user_id:
             headers["X-Sonara-User"] = user_id
-        return self.module.handle(method, path, headers, raw)
+        return path, headers, raw
 
     def hook(
         self, event_type: str, payload: dict[str, Any], *, user_id: str | None = None
@@ -54,10 +63,16 @@ class SonaraHarness:
         return self.call("POST", "/hooks", {"id": uuid.uuid4().hex, "type": event_type, "version": 1,
                                             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ"), "user_id": user_id, "payload": payload})  # fmt: skip
 
-    def ui(self, source: str, *, user_id: str | None = None) -> dict[str, Any]:
-        status, data = self.call("GET", "/ui" + source, user_id=user_id)
+    def ui(self, source: str, *, user_id: str | None = None, query: dict[str, str] | None = None) -> dict[str, Any]:
+        """A page, card, slot (``query={"album_id": …}``) or markers answer (``query={"track_id": …}``)."""
+        status, data = self.call("GET", "/ui" + source, user_id=user_id, query=query)
         assert status == 200, data
         return data
+
+    def asset(self, path: str) -> tuple[int, dict[str, str], bytes]:
+        """``GET /sonara/v1/assets/<path>`` as Sonara downloads component files: ``(status, headers, bytes)``."""
+        full, headers, raw = self._signed("GET", "/assets/" + path, None)
+        return self.module.handle_raw("GET", full, headers, raw)
 
     def action(self, name: str, target_type: str | None = None, target_ids: list[str] | None = None,
                value: str | None = None) -> dict[str, Any]:  # fmt: skip

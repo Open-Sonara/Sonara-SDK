@@ -4,6 +4,8 @@
  * ```ts
  * const harness = await SonaraHarness.create(module);     // activates it with a secret and a fake key
  * await harness.hook("track.discovered", { track_id: "t1" });
+ * await harness.ui("/slots/facts", undefined, { album_id: "a1" }); // slot and marker requests carry their context
+ * const file = await harness.asset("index.html");          // a file of new Module(id, { assetsDir })
  *
  * const sonara = await MockSonara.start();                 // a real HTTP server on localhost
  * sonara.tracks.push({ id: "t1", title: "Song", artists: [{ name: "A" }] });
@@ -17,7 +19,14 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
 import type { Track } from "./client.js";
-import { PREFIX, sign, type Module } from "./module.js";
+import { PREFIX, sign, type Module, type RawResponse } from "./module.js";
+
+interface CallOptions {
+  signed?: boolean;
+  userId?: string | undefined;
+  /** Query parameters, signed with the path as Sonara does (`{ album_id: "…" }`). */
+  query?: Record<string, string> | undefined;
+}
 
 export class SonaraHarness {
   readonly secret = randomBytes(24).toString("base64url");
@@ -35,22 +44,30 @@ export class SonaraHarness {
     return harness;
   }
 
-  async call(method: string, route: string, body?: unknown, options: { signed?: boolean; userId?: string } = {}): Promise<{ status: number; body: any }> {
-    const path = PREFIX + route;
+  async call(method: string, route: string, body?: unknown, options: CallOptions = {}): Promise<{ status: number; body: any }> {
+    const { path, headers, raw } = this.signed(method, route, body, options);
+    return this.module.handle(method, path, headers, raw);
+  }
+
+  /** The path (query string included), headers and body of a request as Sonara sends it. */
+  private signed(method: string, route: string, body: unknown, options: CallOptions) {
+    const search = options.query ? new URLSearchParams(options.query).toString() : "";
+    const path = PREFIX + route + (search ? `?${search}` : "");
     const raw = body === undefined ? "" : JSON.stringify(body);
     const timestamp = String(Math.floor(Date.now() / 1000));
     const headers: Record<string, string> = { "X-Sonara-Module": this.module.id, "X-Sonara-Timestamp": timestamp };
     if (options.signed ?? true) headers["X-Sonara-Signature"] = sign(this.secret, timestamp, method, path, raw);
     if (options.userId) headers["X-Sonara-User"] = options.userId;
-    return this.module.handle(method, path, headers, raw);
+    return { path, headers, raw };
   }
 
   hook(type: string, payload: Record<string, unknown>, userId: string | null = null) {
     return this.call("POST", "/hooks", { id: randomUUID(), type, version: 1, ts: new Date().toISOString(), user_id: userId, payload });
   }
 
-  async ui(source: string, userId?: string): Promise<any> {
-    const { status, body } = await this.call("GET", `/ui${source}`, undefined, { userId });
+  /** A page, card, slot (`query: { album_id }`) or markers answer (`query: { track_id }`). */
+  async ui(source: string, userId?: string, query?: Record<string, string>): Promise<any> {
+    const { status, body } = await this.call("GET", `/ui${source}`, undefined, { userId, query });
     if (status !== 200) throw new Error(`ui ${source}: ${status} ${JSON.stringify(body)}`);
     return body;
   }
@@ -61,6 +78,12 @@ export class SonaraHarness {
     });
     if (status !== 200) throw new Error(`action ${name}: ${status} ${JSON.stringify(body)}`);
     return body;
+  }
+
+  /** `GET /sonara/v1/assets/<path>` as Sonara downloads component files. */
+  asset(path: string): Promise<RawResponse> {
+    const { path: full, headers, raw } = this.signed("GET", `/assets/${path}`, undefined, {});
+    return this.module.handleRaw("GET", full, headers, raw);
   }
 
   async health(): Promise<any> {
