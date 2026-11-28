@@ -25,9 +25,9 @@ For TypeScript, clone the repository and build the package (`cd typescript && np
 ## Documentation
 
 - [python/README.md](python/README.md) and [typescript/README.md](typescript/README.md) cover how to use each SDK.
-- [Sonara's docs/SDK.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/SDK.md) is the overview, and holds the versioning and deprecation policy.
-- [Sonara's docs/MODULES.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/MODULES.md) is the module protocol reference: requests, hooks, interface blocks, providers, recognition and the community module directory.
-- [Sonara's docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/DEVELOPERS.md) covers API keys, scopes and real-time events.
+- [Sonara's docs/SDK.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/SDK.md) is the overview, and holds the versioning and deprecation policy.
+- [Sonara's docs/MODULES.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md) is the module protocol reference: requests, hooks, interface blocks, providers, recognition and the community module directory.
+- [Sonara's docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md) covers API keys, scopes and real-time events.
 
 ## Compatibility
 

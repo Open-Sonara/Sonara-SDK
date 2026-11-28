@@ -29,7 +29,7 @@ with SonaraClient("https://music.example.org", "snr_…") as sonara:
         print(error.status, error.code, error.fields)
 ```
 
-Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/DEVELOPERS.md).
+Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md).
 
 ## Events
 
@@ -88,7 +88,7 @@ sonara-registry sign registry.json --key registry-key.pem
 sonara-registry verify registry.json --public-key <base64 public key>
 ```
 
-The index format is described in [docs/MODULES.md](https://github.com/Open-Sonara/Sonara/blob/main/docs/MODULES.md#community-module-directory).
+The index format is described in [docs/MODULES.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#community-module-directory).
 
 ## Development
 
