@@ -8,7 +8,7 @@ The official software development kits for [Sonara](https://github.com/Open-Sona
 | [typescript/](typescript) | `sonara-sdk` for Node 20+ (the API client and events also work in browsers): the same pieces, with no runtime dependencies |
 | [protocol/](protocol) | `module-protocol-v1.json`, a machine-readable description of the module protocol, copied from Sonara. Both SDKs test their constants against it. |
 
-Modules built with the SDKs, including Listening Journal, the complete example to start from, are in [Open-Sonara/sonara-modules](https://github.com/Open-Sonara/sonara-modules).
+Modules built with the SDKs, including Listening Journal, the complete example to start from, are in [Open-Sonara/Sonara-Modules](https://github.com/Open-Sonara/Sonara-Modules).
 
 ## Install
 

@@ -63,7 +63,7 @@ def status(request):
 module.serve(port=8080)
 ```
 
-Sonara signs every request it sends. `Module.handle` refuses requests that are unsigned, older than five minutes or changed in transit. The module's secret, API key and configuration arrive on activation. With `manifest=` set, `GET /manifest.json` serves the manifest, so an administrator can register the module by its address. [Listening Journal](https://github.com/Open-Sonara/sonara-modules/tree/main/listening-journal) in sonara-modules is a complete module with tests and a Dockerfile.
+Sonara signs every request it sends. `Module.handle` refuses requests that are unsigned, older than five minutes or changed in transit. The module's secret, API key and configuration arrive on activation. With `manifest=` set, `GET /manifest.json` serves the manifest, so an administrator can register the module by its address. [Listening Journal](https://github.com/Open-Sonara/Sonara-Modules/tree/main/listening-journal) in Sonara-Modules is a complete module with tests and a Dockerfile.
 
 ## Testing
 
