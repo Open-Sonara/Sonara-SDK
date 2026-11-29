@@ -35,7 +35,16 @@ EVENTS = {"track.discovered", "track.imported", "track.identification_requested"
           "track.analysis_completed", "track.duplicate_detected", "playlist.created", "playlist.updated",
           "playlist.sync_completed", "playback.started", "playback.completed", "discovery.requested",
           "library.scan_requested", "library.scan_completed", "download.requested", "download.completed",
-          "rewind.generated", "user.created", "system.started", "notification.created"}  # fmt: skip
+          "rewind.generated", "user.created", "system.started", "notification.created",
+          # Sonara Flow (Phase 29)
+          "track.removed", "track.identified", "track.identification_failed", "track.genre_assigned",
+          "track.file_missing", "track.original_missing", "track.alternative_discovered", "album.added",
+          "artist.added", "download.started", "download.failed", "acquisition.approval_requested",
+          "subscription.entry_added", "source.discovered", "playback.skipped", "playback.paused",
+          "playback.queue_finished", "playback.device_changed", "listening.milestone", "track.liked",
+          "track.disliked", "playlist.track_added", "artist.followed", "user.preference_changed",
+          "maintenance.completed", "storage.threshold_reached", "backup.completed", "integration.unavailable",
+          "module.installed", "module.updated", "job.failed"}  # fmt: skip
 # static: no service at all, only interface items, custom components and their files.
 RUNTIMES = ("container", "remote", "static")
 # The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.

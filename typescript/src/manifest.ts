@@ -21,6 +21,14 @@ export const EVENTS = [
   "playlist.sync_completed", "playback.started", "playback.completed", "discovery.requested",
   "library.scan_requested", "library.scan_completed", "download.requested", "download.completed",
   "rewind.generated", "user.created", "system.started", "notification.created",
+  // Sonara Flow (Phase 29)
+  "track.removed", "track.identified", "track.identification_failed", "track.genre_assigned", "track.file_missing",
+  "track.original_missing", "track.alternative_discovered", "album.added", "artist.added", "download.started",
+  "download.failed", "acquisition.approval_requested", "subscription.entry_added", "source.discovered",
+  "playback.skipped", "playback.paused", "playback.queue_finished", "playback.device_changed", "listening.milestone",
+  "track.liked", "track.disliked", "playlist.track_added", "artist.followed", "user.preference_changed",
+  "maintenance.completed", "storage.threshold_reached", "backup.completed", "integration.unavailable",
+  "module.installed", "module.updated", "job.failed",
 ] as const;
 
 export const CAPABILITIES = [
