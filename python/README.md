@@ -99,8 +99,14 @@ module = Module("community.example.podcasts")
 module.automation_trigger("new_episode", label="New episode", produces=[produced("title", "text", "Title")])
 
 
-@module.automation_action("tag", label="Tag the episode", fields=[field("tag", "Tag", required=True)],
-                          produces=[produced("tagged", "boolean", "Tagged")], dry_run=True, idempotent=True)
+@module.automation_action(
+    "tag",
+    label="Tag the episode",
+    fields=[field("tag", "Tag", required=True)],
+    produces=[produced("tagged", "boolean", "Tagged")],
+    dry_run=True,
+    idempotent=True,
+)
 def tag(request):
     if request.dry_run:  # a test run: change nothing, say what you would do
         return ActionResult({"tagged": False}, would=f"Tag as {request.config['tag']}")
