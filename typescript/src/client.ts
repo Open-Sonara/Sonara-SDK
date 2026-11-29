@@ -55,6 +55,41 @@ export interface Track {
   [key: string]: unknown;
 }
 
+/** A library scan (`POST /library/scan`, `GET /library/scans`). */
+export interface Scan {
+  id: string;
+  kind: "incremental" | "full";
+  state: "queued" | "running" | "completed" | "failed" | "cancelled";
+  [key: string]: unknown;
+}
+
+/** Where an Inbox upload went (`POST /inbox/uploads`). */
+export interface InboxUpload {
+  path: string;
+  batch: string;
+  size_bytes: number;
+  sha256: string;
+  readiness: "stable" | "marker";
+  complete: boolean;
+}
+
+/** What a module may store as its analysis result for a track (`analysis:write`). */
+export interface AnalysisValues {
+  bpm?: number;
+  key?: string;
+  mode?: "major" | "minor";
+  energy?: number;
+  danceability?: number;
+  valence?: number;
+  acousticness?: number;
+  instrumentalness?: number;
+  speechiness?: number;
+  loudness_lufs?: number;
+  confidence?: number;
+  labels?: string[];
+  extra?: Record<string, string | number | boolean>;
+}
+
 export function apiRoot(baseUrl: string): string {
   const root = baseUrl.replace(/\/+$/, "");
   return root.endsWith("/api/v1") ? root : `${root}/api/v1`;
@@ -90,17 +125,17 @@ export class SonaraClient {
   }
 
   /** Send a request; paths are relative to `/api/v1`. Returns the decoded JSON (or `null` for 204). */
-  async request<T = unknown>(method: string, path: string, init: { params?: Params; body?: unknown } = {}): Promise<T> {
+  async request<T = unknown>(method: string, path: string, init: { params?: Params; body?: unknown; form?: FormData } = {}): Promise<T> {
     const url = `${this.api}/${path.replace(/^\/+/, "")}${query(init.params)}`;
     const headers: Record<string, string> = { Authorization: `Bearer ${this.options.apiKey}`, Accept: "application/json" };
-    if (init.body !== undefined) headers["Content-Type"] = "application/json";
+    if (init.body !== undefined && !init.form) headers["Content-Type"] = "application/json";
     if (typeof window === "undefined") headers["User-Agent"] = this.options.userAgent ?? "sonara-sdk-js/1.0";
     let response: Response | undefined;
     for (let attempt = 0; attempt <= this.options.retries; attempt++) {
       response = await this.options.fetch(url, {
         method,
         headers,
-        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+        body: init.form ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
         signal: AbortSignal.timeout(this.options.timeoutMs),
       });
       if ((response.status === 429 || response.status === 503) && attempt < this.options.retries) {
@@ -187,5 +222,46 @@ export class SonaraClient {
   /** Start an import from a music link (needs the `imports:write` scope). */
   importLink(url: string, name?: string): Promise<Record<string, unknown>> {
     return this.post("integrations/import", { url, name: name ?? null });
+  }
+
+  // --- for modules: scans, files for the Inbox, analysis results ---------------------------------------------
+  /** Start a library scan (`library:scan` scope; modules: the `library:scan` permission). */
+  startScan(options: { rootId?: string | null; kind?: "incremental" | "full" } = {}): Promise<Scan> {
+    return this.post("library/scan", { root_id: options.rootId ?? null, kind: options.kind ?? "incremental" });
+  }
+
+  /** Recent library scans, newest first (`library:scan`). */
+  async scans(limit = 20): Promise<Scan[]> {
+    return (await this.get<{ items: Scan[] }>("library/scans", { limit })).items;
+  }
+
+  /**
+   * Hand an audio file to the Inbox, which sorts it into the library like any file put in the inbox folder
+   * (`inbox:write` scope; modules: the `inbox:upload` permission). Files of one album share a `batch`;
+   * `complete: false` until its last file when the Inbox waits for a marker.
+   */
+  uploadToInbox(file: Blob | Uint8Array, filename: string, options: { batch?: string; complete?: boolean } = {}): Promise<InboxUpload> {
+    const form = new FormData();
+    form.append("file", file instanceof Blob ? file : new Blob([new Uint8Array(file)]), filename);
+    if (options.batch) form.append("batch", options.batch);
+    form.append("complete", options.complete === false ? "false" : "true");
+    return this.request("POST", "inbox/uploads", { form });
+  }
+
+  /**
+   * Store this module's analysis result for a track (`analysis:write`, modules only). It replaces the module's
+   * previous result and never changes Sonara's own analysis; the answer lists where they differ (`conflicts`).
+   */
+  storeAnalysis(trackId: string, values: AnalysisValues): Promise<Record<string, unknown> & { values: AnalysisValues }> {
+    return this.put(`tracks/${encodeURIComponent(trackId)}/analysis/module`, values);
+  }
+
+  async removeAnalysis(trackId: string): Promise<void> {
+    await this.delete(`tracks/${encodeURIComponent(trackId)}/analysis/module`);
+  }
+
+  /** Every module's analysis result for a track (`library:read`). */
+  async analysisResults(trackId: string): Promise<(Record<string, unknown> & { module_id: string; values: AnalysisValues })[]> {
+    return (await this.get<{ items: (Record<string, unknown> & { module_id: string; values: AnalysisValues })[] }>(`tracks/${encodeURIComponent(trackId)}/analysis/modules`)).items;
   }
 }

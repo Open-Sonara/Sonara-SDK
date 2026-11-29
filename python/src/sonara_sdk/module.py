@@ -20,8 +20,15 @@ serves its custom components' files at ``GET /sonara/v1/assets/<path>`` (for man
 
 Every request from Sonara is signed: ``X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")``,
 where ``<path>`` includes the query string (slot and marker requests carry ``?album_id=…``, ``?track_id=…``).
-:meth:`Module.handle` refuses unsigned, stale (older than five minutes) or tampered requests with 401. The secret
-and API key arrive with ``POST /sonara/v1/activate`` (or can be set from the environment).
+:meth:`Module.handle` refuses unsigned, stale (older than five minutes) or tampered requests with 401.
+
+**Activation needs a shared secret.** ``POST /sonara/v1/activate`` brings the API key and configuration, and it is
+signed like every request, so the module must know the secret first — otherwise anyone who reached it before Sonara
+could take it over. Either start the module with ``SONARA_MODULE_SECRET`` set to the secret shown in Sonara's
+connection details (the module's page), or start it with a secret of your own (``openssl rand -base64 32``) and give
+Sonara the same value: the "Module secret" field when registering, or ``PUT /api/v1/modules/{id}/secret``. A module
+without a secret refuses activation (401). For local development only, ``insecure_activation=True`` (or
+``SONARA_INSECURE_ACTIVATION=1``) accepts the first activation unsigned, as SDK 1.0 did.
 """
 
 from __future__ import annotations
@@ -46,6 +53,16 @@ from sonara_sdk.manifest import ASSET_PATH, asset_type
 logger = logging.getLogger("sonara_sdk.module")
 PREFIX = "/sonara/v1"
 MAX_SKEW_S = 300
+ACTIVATION_HELP = (
+    "No module secret, so Sonara's activation is refused. Start the module with SONARA_MODULE_SECRET set to "
+    "the secret in the module's connection details in Sonara, or give Sonara this module's own secret (the "
+    "Module secret field when registering, or PUT /api/v1/modules/{id}/secret). For local development only, "
+    "SONARA_INSECURE_ACTIVATION=1 accepts the first activation unsigned."
+)
+
+
+def _flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def sign(secret: str, timestamp: str, method: str, path: str, body: bytes) -> str:
@@ -123,6 +140,8 @@ class Module:
     state: dict[str, Any] = field(default_factory=lambda: {"events": []})
     manifest: dict[str, Any] | None = None
     assets_dir: str | Path | None = None  # serves GET /sonara/v1/assets/<path> (see handle_raw)
+    # Development only: accept the first activation unsigned when there is no secret (see the module docstring).
+    insecure_activation: bool = field(default_factory=lambda: _flag("SONARA_INSECURE_ACTIVATION"))
     _hooks: dict[str, list[Callable[[HookEvent], Any]]] = field(default_factory=dict)
     _ui: dict[str, Handler] = field(default_factory=dict)
     _actions: dict[str, Handler] = field(default_factory=dict)
@@ -132,6 +151,7 @@ class Module:
     _on_activate: list[Callable[[dict[str, Any]], Any]] = field(default_factory=list)
     _on_configure: list[Callable[[dict[str, Any]], Any]] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    _explained: bool = False
 
     # --- decorators ------------------------------------------------------------------------------------------
     def on(self, event_type: str) -> Callable[[Callable[[HookEvent], Any]], Callable[[HookEvent], Any]]:
@@ -156,7 +176,11 @@ class Module:
         return register
 
     def provider(self, operation: str) -> Callable[[Handler], Handler]:
-        """``search_tracks``, ``get_track``, ``get_playlist``, ``get_recommendations``… (see docs/MODULES.md)."""
+        """``search_tracks``, ``get_track``, ``get_playlist``, ``get_recommendations``, ``get_music_videos``… (see
+        MODULES.md). ``get_music_videos`` (provider capability ``music_videos``) gets ``{track: {title, artists, album,
+        duration_ms, isrc, musicbrainz_recording_id}, limit}`` and answers ``{videos: [{url, title, channel?,
+        duration_ms?, official?, kind?, confidence?}]}``: YouTube, Vimeo or Dailymotion addresses only. Sonara scores
+        them like its own matches (never above ``confidence``) and suggests them for review."""
 
         def register(fn: Handler) -> Handler:
             self._provider[operation] = fn
@@ -203,7 +227,12 @@ class Module:
             return 404, {"error": "not found"}
         route = target[len(PREFIX) :]
         first_activation = route == "/activate" and self.secret is None
-        if not first_activation and (self.secret is None or not verify(self.secret, headers, method, path, body)):
+        if first_activation and not self.insecure_activation:
+            self._explain()
+            return 401, {"error": "no module secret: set SONARA_MODULE_SECRET (see the module's connection details)"}
+        if first_activation:
+            logger.warning("accepting an unsigned activation (insecure_activation is on: for development only)")
+        elif self.secret is None or not verify(self.secret, headers, method, path, body):
             return 401, {"error": "bad signature"}
         try:
             data = json.loads(body) if body else {}
@@ -220,6 +249,12 @@ class Module:
         except Exception as exc:  # a handler failed: Sonara records it and retries hooks
             logger.exception("module handler failed", extra={"path": route})
             return 500, {"error": str(exc)[:300]}
+
+    def _explain(self) -> None:
+        """Say once, in the log, why activation is refused and how to fix it."""
+        if not self._explained:
+            self._explained = True
+            logger.warning(ACTIVATION_HELP)
 
     def handle_raw(
         self, method: str, path: str, headers: dict[str, str], body: bytes
@@ -300,6 +335,8 @@ class Module:
     def server(self, host: str = "0.0.0.0", port: int = 8080) -> ThreadingHTTPServer:
         """The HTTP server :meth:`serve` runs, bound but not started (``serve_forever()`` starts it)."""
         module = self
+        if self.secret is None and not self.insecure_activation:
+            self._explain()
 
         class _Handler(BaseHTTPRequestHandler):
             def _do(self) -> None:

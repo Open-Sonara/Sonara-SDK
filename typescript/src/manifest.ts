@@ -6,15 +6,19 @@
 export const PERMISSIONS = [
   "library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
   "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
-  "recognition:audio", "users:read", "ui:custom_code",
+  "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload", "analysis:write",
+  "notifications:read",
 ] as const;
+
+/** Scopes only a module's service key gets (personal API keys can't use the endpoints behind them). */
+export const MODULE_ONLY_SCOPES = ["analysis:write"] as const;
 
 export const EVENTS = [
   "track.discovered", "track.imported", "track.identification_requested", "track.metadata_updated",
   "track.analysis_completed", "track.duplicate_detected", "playlist.created", "playlist.updated",
   "playlist.sync_completed", "playback.started", "playback.completed", "discovery.requested",
   "library.scan_requested", "library.scan_completed", "download.requested", "download.completed",
-  "rewind.generated", "user.created", "system.started",
+  "rewind.generated", "user.created", "system.started", "notification.created",
 ] as const;
 
 export const CAPABILITIES = [
@@ -24,7 +28,7 @@ export const CAPABILITIES = [
   "export_provider", "theme", "authentication_integration",
 ] as const;
 
-export const UNSUPPORTED_CAPABILITIES = ["authentication_integration"] as const;
+export const UNSUPPORTED_CAPABILITIES = ["storage_integration", "authentication_integration"] as const;
 
 export const FRONTEND_KEYS = [
   "sidebar", "settings_panels", "dashboard_cards", "context_actions", "page_actions", "import_providers",
@@ -128,7 +132,9 @@ export interface Component {
 
 export interface Frontend {
   sidebar?: (FrontendItem & Content & { icon?: string })[];
-  settings_panels?: FrontendItem[];
+  /** With a `source`: the module's blocks for each person (Settings → Module settings). Without: the module's own
+   * settings form (`config_schema`), for administrators. Never a component. */
+  settings_panels?: (FrontendItem & { source?: string })[];
   dashboard_cards?: (FrontendItem & Content & { refresh_s?: number })[];
   context_actions?: (FrontendItem & {
     targets: ("track" | "album" | "artist" | "playlist")[];
@@ -212,6 +218,29 @@ export const STATIC_PERMISSIONS = ["ui:custom_code"] as const;
 export const COMPONENT_HEIGHT = { minimum: 40, maximum: 1200, default: 160 } as const;
 /** Minimum, maximum and default refresh of content items, in seconds. */
 export const REFRESH_S = { minimum: 30, maximum: 86400, default: 300 } as const;
+/** Where Sonara fetches content from the module: `GET /sonara/v1/ui<source>`. */
+export const SOURCE = /^\/[a-z0-9][a-z0-9/_.-]{0,100}$/;
+/** Settings panels take an optional source and never a component. */
+export const OPTIONAL_SOURCE_GROUPS = ["settings_panels"] as const;
+/** `config_schema`: the settings an administrator fills in, checked like the server checks them. */
+export const CONFIG_KEY = /^[a-z][a-z0-9_]{0,39}$/;
+export const MAX_CONFIG_FIELDS = 40;
+export const CONFIG_FIELD_TYPES = ["string", "integer", "number", "boolean"] as const;
+export const CONFIG_FIELDS = ["type", "title", "description", "default", "enum", "minimum", "maximum", "max_length", "pattern", "secret", "required"] as const;
+export const CONFIG_LIMITS = { title: 80, description: 300, enum: 50, pattern: 200, maxLength: { minimum: 1, maximum: 10_000 } } as const;
+/** Provider operations (`POST /sonara/v1/provider/<operation>`). */
+export const PROVIDER_OPERATIONS = [
+  "search_tracks", "search_albums", "search_artists", "get_track", "get_album", "get_artist", "get_playlist",
+  "get_recommendations", "get_preview", "get_music_videos",
+] as const;
+/**
+ * `get_music_videos` (provider capability `music_videos`): body `{ track: { title, artists, album, duration_ms, isrc,
+ * musicbrainz_recording_id }, limit }`, answer `{ videos: [{ url, title, channel?, duration_ms?, official?, kind?,
+ * confidence? }] }` — videos on these services, which Sonara plays in their own embedded players.
+ */
+export const MUSIC_VIDEO_HOSTS = ["youtube", "vimeo", "dailymotion"] as const;
+export const VIDEO_KINDS = ["official", "lyric", "live", "acoustic", "visualizer", "user", "alternate"] as const;
+export const MAX_VIDEOS = 10;
 
 const has = (list: readonly string[], value: unknown): boolean => typeof value === "string" && list.includes(value);
 const filled = (value: unknown): boolean =>
@@ -244,7 +273,49 @@ export function checkManifest(manifest: Manifest): string[] {
     if (!has(FRONTEND_KEYS, key)) problems.push(`frontend: unknown ${key}`);
   if (manifest.events?.length && !permissions.includes("events:subscribe"))
     problems.push("events need the events:subscribe permission");
-  return [...problems, ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets)];
+  return [...problems, ...configProblems(manifest.config_schema), ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets)];
+}
+
+const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+
+/** `config_schema` checked like the server checks it (keys, field types, lengths, limits, unknown keys). */
+function configProblems(schema: unknown): string[] {
+  if (schema === undefined || schema === null) return [];
+  if (typeof schema !== "object" || Array.isArray(schema)) return ["config_schema: an object of settings"];
+  const entries = Object.entries(schema as Loose);
+  const problems: string[] = [];
+  if (entries.length > MAX_CONFIG_FIELDS) problems.push(`config_schema: at most ${MAX_CONFIG_FIELDS} settings`);
+  for (const [key, spec] of entries) {
+    const where = `config_schema.${key}`;
+    if (!CONFIG_KEY.test(key)) problems.push(`config key '${key}': lower case letters, digits and _`);
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      problems.push(`${where}: an object with type and title`);
+      continue;
+    }
+    const field = spec as Loose;
+    for (const name of Object.keys(field)) if (!has(CONFIG_FIELDS, name)) problems.push(`${where}: unknown field ${name}`);
+    if (!has(CONFIG_FIELD_TYPES, field["type"])) problems.push(`${where}.type: one of ${CONFIG_FIELD_TYPES.join(", ")}`);
+    const title = field["title"];
+    if (typeof title !== "string" || title.trim().length < 1 || title.trim().length > CONFIG_LIMITS.title)
+      problems.push(`${where}.title: 1-${CONFIG_LIMITS.title} characters`);
+    const description = field["description"];
+    if (description !== undefined && description !== null && (typeof description !== "string" || description.trim().length > CONFIG_LIMITS.description))
+      problems.push(`${where}.description: at most ${CONFIG_LIMITS.description} characters`);
+    const choices = field["enum"];
+    if (choices !== undefined && choices !== null && (!Array.isArray(choices) || choices.length > CONFIG_LIMITS.enum || !choices.every((c) => typeof c === "string" || isNumber(c))))
+      problems.push(`${where}.enum: a list of at most ${CONFIG_LIMITS.enum} texts or numbers`);
+    for (const bound of ["minimum", "maximum"] as const)
+      if (field[bound] !== undefined && field[bound] !== null && !isNumber(field[bound])) problems.push(`${where}.${bound}: a number`);
+    const maxLength = field["max_length"];
+    if (maxLength !== undefined && maxLength !== null && (!isNumber(maxLength) || !Number.isInteger(maxLength) || maxLength < CONFIG_LIMITS.maxLength.minimum || maxLength > CONFIG_LIMITS.maxLength.maximum))
+      problems.push(`${where}.max_length: ${CONFIG_LIMITS.maxLength.minimum}-${CONFIG_LIMITS.maxLength.maximum}`);
+    const pattern = field["pattern"];
+    if (pattern !== undefined && pattern !== null && (typeof pattern !== "string" || pattern.trim().length > CONFIG_LIMITS.pattern))
+      problems.push(`${where}.pattern: at most ${CONFIG_LIMITS.pattern} characters`);
+    for (const flag of ["secret", "required"] as const)
+      if (flag in field && typeof field[flag] !== "boolean") problems.push(`${where}.${flag}: true or false`);
+  }
+  return problems;
 }
 
 /** A static module has no service: nothing may need Sonara to call it. */
@@ -320,6 +391,15 @@ function uiProblems(manifest: Manifest, frontend: Frontend, permissions: readonl
   const markers = items(frontend, "seek_bar_markers");
   if (markers.length && !permissions.includes("playback:read")) problems.push("frontend.seek_bar_markers needs the playback:read permission");
   for (const marker of markers) if (!marker["source"]) problems.push(`frontend.seek_bar_markers.${String(marker["id"])}: source is required`);
+  for (const group of OPTIONAL_SOURCE_GROUPS)
+    for (const item of items(frontend, group))
+      if (item["component"]) problems.push(`frontend.${group}.${String(item["id"])}: settings panels take a source, not a component`);
+  for (const group of [...CONTENT_GROUPS, ...SOURCE_ONLY_GROUPS, ...OPTIONAL_SOURCE_GROUPS, "seek_bar_markers"] as const)
+    for (const item of items(frontend, group)) {
+      const source = item["source"];
+      if (source && (typeof source !== "string" || !SOURCE.test(source)))
+        problems.push(`frontend.${group}.${String(item["id"])}: source is a path like /cards/status`);
+    }
   return problems;
 }
 

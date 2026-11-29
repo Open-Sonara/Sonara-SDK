@@ -68,3 +68,35 @@ def test_rules_match_the_protocol() -> None:
     assert list(m.SOURCE_ONLY_GROUPS) == PROTOCOL["source_only_groups"]
     assert list(m.STATIC_FORBIDDEN) == PROTOCOL["static"]["forbidden"]
     assert list(m.STATIC_PERMISSIONS) == PROTOCOL["static"]["permissions"]
+
+
+def test_module_data_and_realtime_sections() -> None:
+    from sonara_sdk import manifest as m
+
+    assert list(PROTOCOL["provider_operations"]) == list(m.PROVIDER_OPERATIONS)
+    videos = PROTOCOL["music_videos"]
+    assert videos["operation"] in m.PROVIDER_OPERATIONS and videos["capability"] == "music_videos"
+    assert (list(videos["hosts"]), list(videos["kinds"]), videos["max_videos"]) == (
+        list(m.MUSIC_VIDEO_HOSTS), list(m.VIDEO_KINDS), m.MAX_VIDEOS)  # fmt: skip
+    assert list(PROTOCOL["module_only_scopes"]) == list(m.MODULE_ONLY_SCOPES)
+    config = PROTOCOL["config_schema"]
+    assert m.CONFIG_KEY.pattern == config["key_pattern"] and config["max_fields"] == m.MAX_CONFIG_FIELDS
+    assert list(config["fields"]) == list(m.CONFIG_FIELDS)
+    assert list(PROTOCOL["config_field_types"]) == list(m.CONFIG_FIELD_TYPES)
+    assert (config["title_max"], config["description_max"], config["enum_max"], config["pattern_max"]) == (
+        m.CONFIG_TITLE_MAX, m.CONFIG_DESCRIPTION_MAX, m.CONFIG_ENUM_MAX, m.CONFIG_PATTERN_MAX)  # fmt: skip
+    assert (config["max_length"]["minimum"], config["max_length"]["maximum"]) == m.CONFIG_MAX_LENGTH
+    panels = PROTOCOL["settings_panels"]
+    assert panels == {"source": "optional", "component": False, "without_source": "config_schema"}
+    assert list(m.OPTIONAL_SOURCE_GROUPS) == ["settings_panels"]
+    activation = PROTOCOL["activation"]
+    assert activation["signed"] is True and activation["pre_shared_secret"] == "SONARA_MODULE_SECRET"
+    assert activation["insecure_flag"] == "SONARA_INSECURE_ACTIVATION"
+    assert PROTOCOL["inbox_upload"]["path"] == "/api/v1/inbox/uploads"
+    assert PROTOCOL["inbox_upload"]["needs"] in m.PERMISSIONS and PROTOCOL["analysis"]["needs"] in m.PERMISSIONS
+    assert PROTOCOL["analysis"]["path"] == "/api/v1/tracks/{track_id}/analysis/module"
+    realtime = PROTOCOL["realtime"]
+    assert (realtime["websocket"], realtime["sse"]) == ("/api/v1/ws", "/api/v1/events")
+    from sonara_sdk.testing import CHANNELS
+
+    assert list(realtime["channels"]) == list(CHANNELS)

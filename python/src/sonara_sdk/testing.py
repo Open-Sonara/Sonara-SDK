@@ -2,7 +2,7 @@
 
 from sonara_sdk.testing import SonaraHarness, MockSonara
 
-harness = SonaraHarness(module)            # activates it with a secret and a fake key
+harness = SonaraHarness(module)            # shares a secret with the module and activates it (signed)
 harness.hook("track.discovered", {"track_id": "t1"})
 page = harness.ui("/cards/status")
 facts = harness.ui("/slots/facts", query={"album_id": "a1"})   # slot and marker requests carry their context
@@ -11,32 +11,49 @@ status, headers, data = harness.asset("index.html")           # a file of Module
 with MockSonara() as sonara:               # a real HTTP server on localhost
     sonara.tracks.append({"id": "t1", "title": "Song", "artists": [{"name": "A"}]})
     client = SonaraClient(sonara.url, sonara.api_key)
+    sonara.emit("library.track_added", {"track_id": "t1"})   # to /api/v1/events (SSE) and /api/v1/ws listeners
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import secrets
+import socket
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
+from email.parser import BytesParser
+from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 
 from sonara_sdk.module import PREFIX, Module, sign
+from sonara_sdk.socket import CLOSE, PING, PONG, TEXT, FrameReader, MessageAssembler, accept_key, encode_frame
+
+CHANNELS = ("playback", "library", "playlist", "download", "workspace")
+REPLAY = 200  # like Sonara: the last 200 events can be replayed
 
 
 class SonaraHarness:
-    """Signs requests and sends them straight to :meth:`Module.handle` (no network)."""
+    """Signs requests and sends them straight to :meth:`Module.handle` (no network).
+
+    Like an administrator, it shares a secret with the module before activating it: the module's own secret when
+    it has one (``SONARA_MODULE_SECRET``), else a random one it gives the module. The activation is signed.
+    """
 
     def __init__(self, module: Module, *, config: dict[str, Any] | None = None) -> None:
         self.module = module
-        self.secret = secrets.token_urlsafe(24)
+        if module.secret is None:
+            module.secret = secrets.token_urlsafe(24)  # pre-shared, as an administrator would
+        self.secret = module.secret
         self.api_key = "snr_test_" + secrets.token_urlsafe(16)
         status, _ = self.call("POST", "/activate", {"module_id": module.id, "secret": self.secret, "api_key": self.api_key,
                                                    "api_url": "http://sonara.test/api/v1", "config": config or {},
-                                                   "granted": [], "scopes": []}, signed=False)  # fmt: skip
+                                                   "granted": [], "scopes": []})  # fmt: skip
         assert status == 200, "activation failed"
 
     def call(self, method: str, route: str, body: dict[str, Any] | None = None, *, signed: bool = True,
@@ -86,11 +103,30 @@ class SonaraHarness:
         return self.call("GET", "/health")[1]
 
 
-class MockSonara:
-    """A small in-memory Sonara API on localhost: tracks, search, playlists, now playing and events."""
+def _error(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:
+    return status, {"error": {"code": code, "message": message}}
 
-    def __init__(self, api_key: str = "snr_mock_key") -> None:
+
+def _channel(event: dict[str, Any]) -> str:
+    return str(event.get("type", "")).split(".", 1)[0]
+
+
+class MockSonara:
+    """A small in-memory Sonara API on localhost: tracks, search, playlists, now playing, library scans, Inbox
+    uploads, module analysis results, and real-time events.
+
+    :meth:`emit` records an event (``{id, type, version, ts, seq, session_id, payload}``) and sends it to every
+    listener of its channel: ``GET /api/v1/events`` (server-sent events, with ``since`` / ``Last-Event-ID``
+    replay) and the WebSocket ``/api/v1/ws`` (hello, snapshot, subscribe with ``since``, ping, events), both as
+    Sonara speaks them. ``channels`` are the channels the key may read; :meth:`drop_connections` cuts every live
+    connection (to test reconnecting).
+    """
+
+    def __init__(self, api_key: str = "snr_mock_key", *, heartbeat_s: float = 25.0, reconnect_ms: int = 1000) -> None:
         self.api_key = api_key
+        self.heartbeat_s = heartbeat_s
+        self.reconnect_ms = reconnect_ms
+        self.channels: set[str] = set(CHANNELS)
         self.tracks: list[dict[str, Any]] = []
         self.playlists: dict[str, dict[str, Any]] = {}
         self.now_playing: dict[str, Any] = {
@@ -100,8 +136,16 @@ class MockSonara:
             "playback": None,
             "device": None,
         }
-        self.events: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []  # every event emitted (replay uses the last 200)
+        self.scans: list[dict[str, Any]] = []
+        self.uploads: list[dict[str, Any]] = []  # {filename, batch, complete, data}
+        self.analysis: dict[str, dict[str, Any]] = {}  # track id -> values the module stored
+        self.subscriptions: list[dict[str, Any]] = []  # WebSocket subscribe messages, as received
         self.requests: list[tuple[str, str]] = []
+        self._seq = 0
+        self._cond = threading.Condition()
+        self._generation = 0  # bumped by drop_connections()
+        self._closing = False
         self._server: ThreadingHTTPServer | None = None
 
     @property
@@ -109,6 +153,36 @@ class MockSonara:
         assert self._server is not None
         return f"http://127.0.0.1:{self._server.server_address[1]}"
 
+    # --- events ----------------------------------------------------------------------------------------------
+    def emit(
+        self, event_type: str, payload: dict[str, Any] | None = None, *, user_id: str | None = None
+    ) -> dict[str, Any]:
+        """Record an event and send it to the listeners of its channel (the part of the type before the first dot).
+        With ``user_id`` it is a copy of someone's event as a module receives it (``payload.user_id``)."""
+        body = dict(payload or {})
+        if user_id is not None:
+            body["user_id"] = user_id
+        with self._cond:
+            self._seq += 1
+            event = {"id": uuid.uuid4().hex, "type": event_type, "version": 1, "ts": datetime.now(UTC).isoformat(),
+                     "seq": self._seq, "session_id": None, "payload": body}  # fmt: skip
+            self.events.append(event)
+            self._cond.notify_all()
+        return event
+
+    def drop_connections(self) -> None:
+        """Cut every open event stream and WebSocket, as a restart or a network failure would."""
+        with self._cond:
+            self._generation += 1
+            self._cond.notify_all()
+
+    def _since(self, since: int, channels: set[str]) -> tuple[list[dict[str, Any]], bool]:
+        """(events after ``since`` in these channels, complete?) — incomplete when older ones were dropped."""
+        kept = self.events[-REPLAY:]
+        complete = not kept or kept[0]["seq"] <= since + 1 or since >= self._seq
+        return [e for e in kept if e["seq"] > since and _channel(e) in channels], complete
+
+    # --- the server ------------------------------------------------------------------------------------------
     def __enter__(self) -> Self:
         mock = self
 
@@ -125,11 +199,27 @@ class MockSonara:
                 path, _, query = self.path.partition("?")
                 mock.requests.append((self.command, path))
                 if self.headers.get("Authorization") != f"Bearer {mock.api_key}":
-                    self._reply(401, {"error": {"code": "unauthenticated", "message": "Not signed in."}})
+                    self._reply(*_error(401, "unauthenticated", "Not signed in."))
+                    return
+                route = path.removeprefix("/api/v1")
+                if self.command == "GET" and route == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":
+                    mock._websocket(self)
+                    return
+                if self.command == "GET" and route == "/events":
+                    mock._event_stream(self, query)
                     return
                 length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length)) if length else {}
-                status, data = mock.route(self.command, path.removeprefix("/api/v1"), query, body)
+                raw = self.rfile.read(length) if length else b""
+                content_type = self.headers.get("Content-Type") or ""
+                if content_type.startswith("multipart/form-data"):
+                    body: Any = _form(content_type, raw)
+                else:
+                    body = json.loads(raw) if raw else {}
+                status, data = mock.route(self.command, route, query, body)
+                if status == 204:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 self._reply(status, data)
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _do
@@ -142,21 +232,196 @@ class MockSonara:
         return self
 
     def __exit__(self, *_: object) -> None:
+        with self._cond:
+            self._closing = True
+            self._cond.notify_all()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
 
-    def route(self, method: str, path: str, query: str, body: Any) -> tuple[int, Any]:
-        from urllib.parse import parse_qs
+    def _allowed(self, wanted: set[str]) -> set[str]:
+        return wanted & self.channels
 
+    def _event_stream(self, handler: BaseHTTPRequestHandler, query: str) -> None:
+        """``GET /api/v1/events``: server-sent events, as Sonara sends them."""
+        params = parse_qs(query)
+        wanted = {c.strip() for c in (params.get("channels") or ["playback"])[0].split(",") if c.strip()}
+        granted = self._allowed(wanted)
+        if not granted:
+            status, data = _error(403, "forbidden", "None of these channels are available to you.")
+            raw = json.dumps(data).encode()
+            handler.send_response(status)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.end_headers()
+            handler.wfile.write(raw)
+            return
+        since_raw = (params.get("since") or [""])[0] or handler.headers.get("Last-Event-ID")
+        since = int(since_raw) if since_raw and since_raw.isdigit() else None
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+
+        def frame(event: dict[str, Any]) -> bytes:
+            return f"id: {event['seq']}\nevent: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+        try:
+            handler.wfile.write(b"retry: 5000\n\n")
+            with self._cond:
+                generation, position = self._generation, len(self.events)
+                missed, complete = self._since(since, granted) if since is not None else ([], True)
+                seq = self._seq
+            if not complete:
+                handler.wfile.write(f"event: resync\ndata: {json.dumps({'seq': seq})}\n\n".encode())
+            for event in missed:
+                handler.wfile.write(frame(event))
+            handler.wfile.flush()
+            while True:
+                with self._cond:
+                    self._cond.wait_for(lambda seen=position: self._closing or self._generation != generation  # type: ignore[misc]
+                                        or len(self.events) > seen, timeout=self.heartbeat_s)  # fmt: skip
+                    if self._closing or self._generation != generation:
+                        return
+                    new, position = self.events[position:], len(self.events)
+                if not new:
+                    handler.wfile.write(b": heartbeat\n\n")
+                for event in new:
+                    if _channel(event) in granted:
+                        handler.wfile.write(frame(event))
+                handler.wfile.flush()
+        except (BrokenPipeError, ConnectionError, OSError):
+            return
+        finally:
+            handler.close_connection = True
+
+    def _websocket(self, handler: BaseHTTPRequestHandler) -> None:
+        """``/api/v1/ws``: the WebSocket protocol of Sonara's api/events_api.py."""
+        key = handler.headers.get("Sec-WebSocket-Key")
+        if not key or handler.headers.get("Sec-WebSocket-Version") != "13":
+            handler.send_response(400)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        handler.send_response(101, "Switching Protocols")
+        handler.send_header("Upgrade", "websocket")
+        handler.send_header("Connection", "Upgrade")
+        handler.send_header("Sec-WebSocket-Accept", accept_key(key))
+        handler.end_headers()
+        handler.wfile.flush()
+        handler.close_connection = True
+        sock: socket.socket = handler.connection
+        lock = threading.Lock()
+
+        def send(message: dict[str, Any]) -> None:
+            with lock:
+                sock.sendall(encode_frame(TEXT, json.dumps(message).encode(), mask=False))
+
+        reader, messages = FrameReader(), MessageAssembler()
+        channels: set[str] = set()
+        with self._cond:
+            generation, position = self._generation, len(self.events)
+        try:
+            send({"type": "hello", "version": 1, "seq": self._seq, "heartbeat_s": self.heartbeat_s,
+                  "reconnect": {"min_ms": self.reconnect_ms, "max_ms": max(self.reconnect_ms, 30000)},
+                  "channels": sorted(self.channels)})  # fmt: skip
+            send({"type": "snapshot", "now_playing": self.now_playing if "playback" in self.channels else None})
+            last_sent = time.monotonic()
+            sock.settimeout(0.05)
+            while True:
+                with self._cond:
+                    if self._closing or self._generation != generation:
+                        with contextlib.suppress(OSError):
+                            sock.sendall(encode_frame(CLOSE, (1012).to_bytes(2, "big"), mask=False))
+                        return
+                    new, position = self.events[position:], len(self.events)
+                for event in new:
+                    if _channel(event) in channels:
+                        send(event)
+                        last_sent = time.monotonic()
+                if time.monotonic() - last_sent >= self.heartbeat_s:
+                    send({"type": "ping"})
+                    last_sent = time.monotonic()
+                try:
+                    data = sock.recv(65536)
+                except TimeoutError:
+                    continue
+                if not data:
+                    return
+                reader.feed(data)
+                for fin, opcode, payload in reader.frames():
+                    done = messages.add(fin, opcode, payload)
+                    if done is None:
+                        continue
+                    kind, body = done
+                    if kind == CLOSE:
+                        with contextlib.suppress(OSError):
+                            sock.sendall(encode_frame(CLOSE, body[:2] or (1000).to_bytes(2, "big"), mask=False))
+                        return
+                    if kind == PING:
+                        with lock:
+                            sock.sendall(encode_frame(PONG, body, mask=False))
+                        continue
+                    if kind != TEXT:
+                        continue
+                    channels, position = self._ws_message(send, body, channels, position)
+        except (BrokenPipeError, ConnectionError, OSError):
+            return
+
+    def _ws_message(self, send: Any, body: bytes, channels: set[str], position: int) -> tuple[set[str], int]:
+        try:
+            message = json.loads(body) if len(body) <= 4096 else None
+        except ValueError:
+            message = None
+        if not isinstance(message, dict):
+            send({"type": "error", "code": "bad_message", "message": "Messages are JSON objects."})
+            return channels, position
+        if message.get("type") == "ping":
+            send({"type": "pong"})
+        elif message.get("type") == "subscribe":
+            self.subscriptions.append(message)
+            wanted = {str(c) for c in message.get("channels") or [] if isinstance(c, str)}
+            granted = self._allowed(wanted)
+            send({"type": "subscribed", "channels": sorted(granted), "denied": sorted(wanted - granted)})
+            since = message.get("since")
+            with self._cond:
+                position = len(self.events)
+                missed: list[dict[str, Any]] = []
+                complete = True
+                if isinstance(since, int) and not isinstance(since, bool) and since >= 0:
+                    missed, complete = self._since(since, granted)
+                seq = self._seq
+            if not complete:
+                send({"type": "resync", "seq": seq})
+            for event in missed:
+                send(event)
+            return granted, position
+        else:
+            send({"type": "error", "code": "unknown_type", "message": "Unknown message type."})
+        return channels, position
+
+    def route(self, method: str, path: str, query: str, body: Any) -> tuple[int, Any]:
         params = parse_qs(query)
         if method == "GET" and path == "/tracks":
             ids = params.get("ids")
             items = [t for t in self.tracks if not ids or t["id"] in ids]
             return 200, {"items": items, "next_cursor": None}
+        if method == "GET" and path.startswith("/tracks/") and path.endswith("/analysis/modules"):
+            stored = self.analysis.get(path.split("/")[2])
+            return 200, {"items": [] if stored is None else [{"module_id": "mock", "module": "Mock module",
+                                                              "values": stored, "conflicts": []}]}  # fmt: skip
+        if path.startswith("/tracks/") and path.endswith("/analysis/module") and method in ("PUT", "DELETE"):
+            track_id = path.split("/")[2]
+            if not any(t["id"] == track_id for t in self.tracks):
+                return _error(404, "not_found", "Track not found.")
+            if method == "DELETE":
+                self.analysis.pop(track_id, None)
+                return 204, None
+            self.analysis[track_id] = dict(body)
+            return 200, {"module_id": "mock", "module": "Mock module", "values": dict(body), "conflicts": []}
         if method == "GET" and path.startswith("/tracks/"):
             found = next((t for t in self.tracks if t["id"] == path.split("/")[2]), None)
-            return (200, found) if found else (404, {"error": {"code": "not_found", "message": "Track not found."}})
+            return (200, found) if found else _error(404, "not_found", "Track not found.")
         if method == "GET" and path == "/search":
             q = (params.get("q") or [""])[0].lower()
             return 200, {
@@ -178,9 +443,46 @@ class MockSonara:
         if method == "POST" and path.endswith("/tracks") and path.startswith("/playlists/"):
             existing = self.playlists.get(path.split("/")[2])
             if existing is None:
-                return 404, {"error": {"code": "not_found", "message": "Playlist not found."}}
+                return _error(404, "not_found", "Playlist not found.")
             existing["track_ids"] += list(body.get("track_ids") or [])
             return 200, {"added": len(body.get("track_ids") or [])}
-        if method == "GET" and path == "/events":
-            return 200, {"note": "use events_stream() in tests"}
-        return 404, {"error": {"code": "not_found", "message": f"{method} {path} is not mocked"}}
+        if method == "POST" and path == "/library/scan":
+            if body.get("kind", "incremental") not in ("incremental", "full"):
+                return 422, {"error": {"code": "validation_error", "message": "Invalid input.",
+                                       "details": {"fields": {"kind": ["incremental or full"]}}}}  # fmt: skip
+            scan = {"id": uuid.uuid4().hex, "root": None if not body.get("root_id") else {"id": body["root_id"]},
+                    "kind": body.get("kind", "incremental"), "state": "queued", "trigger": "manual"}  # fmt: skip
+            self.scans.insert(0, scan)
+            return 202, scan
+        if method == "GET" and path == "/library/scans":
+            return 200, {"items": self.scans[: int((params.get("limit") or ["20"])[0])]}
+        if method == "POST" and path == "/inbox/uploads":
+            return self._upload(body)
+        return _error(404, "not_found", f"{method} {path} is not mocked")
+
+    def _upload(self, form: Any) -> tuple[int, Any]:
+        file = form.get("file") if isinstance(form, dict) else None
+        if not isinstance(file, tuple) or not file[1]:
+            return 422, {"error": {"code": "validation_error", "message": "Invalid input.",
+                                   "details": {"fields": {"file": ["required"]}}}}  # fmt: skip
+        filename, data = file
+        batch = form.get("batch") or "upload-mock"
+        complete = str(form.get("complete", "true")).lower() != "false"
+        self.uploads.append({"filename": filename, "batch": batch, "complete": complete, "data": data})
+        return 201, {"path": f"{batch}/{filename}", "batch": batch, "size_bytes": len(data),
+                     "sha256": hashlib.sha256(data).hexdigest(), "readiness": "stable", "complete": complete}  # fmt: skip
+
+
+def _form(content_type: str, raw: bytes) -> dict[str, Any]:
+    """A multipart form: text fields as strings, files as ``(filename, bytes)``."""
+    message = BytesParser(policy=HTTP).parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode() + raw)
+    out: dict[str, Any] = {}
+    for part in message.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not isinstance(name, str):
+            continue
+        payload = part.get_payload(decode=True)
+        data = payload if isinstance(payload, bytes) else b""
+        filename = part.get_filename()
+        out[name] = (filename, data) if filename is not None else data.decode("utf-8")
+    return out

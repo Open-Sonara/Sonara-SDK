@@ -2,7 +2,7 @@
  * Testing utilities: call a module as Sonara would, and a mock Sonara server for module code that uses the API.
  *
  * ```ts
- * const harness = await SonaraHarness.create(module);     // activates it with a secret and a fake key
+ * const harness = await SonaraHarness.create(module);     // shares a secret with the module and activates it (signed)
  * await harness.hook("track.discovered", { track_id: "t1" });
  * await harness.ui("/slots/facts", undefined, { album_id: "a1" }); // slot and marker requests carry their context
  * const file = await harness.asset("index.html");          // a file of new Module(id, { assetsDir })
@@ -10,16 +10,24 @@
  * const sonara = await MockSonara.start();                 // a real HTTP server on localhost
  * sonara.tracks.push({ id: "t1", title: "Song", artists: [{ name: "A" }] });
  * const client = new SonaraClient(sonara.url, { apiKey: sonara.apiKey });
+ * sonara.emit("library.track_added", { track_id: "t1" }); // to /api/v1/events (SSE) and /api/v1/ws listeners
  * await sonara.stop();
  * ```
  */
 
-import { randomBytes, randomUUID } from "node:crypto";
-import { createServer, type Server } from "node:http";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
 
 import type { Track } from "./client.js";
 import { PREFIX, sign, type Module, type RawResponse } from "./module.js";
+import { FrameReader, MessageAssembler, OPCODES, acceptKey, encodeFrame } from "./socket.js";
+
+/** The event channels Sonara has (the part of an event type before the first dot). */
+export const CHANNELS = ["playback", "library", "playlist", "download", "workspace"] as const;
+/** Like Sonara: the last 200 events can be replayed. */
+export const REPLAY = 200;
 
 interface CallOptions {
   signed?: boolean;
@@ -28,18 +36,26 @@ interface CallOptions {
   query?: Record<string, string> | undefined;
 }
 
+/**
+ * Signs requests and sends them straight to `module.handle()` (no network). Like an administrator, it shares a
+ * secret with the module before activating it: the module's own (`SONARA_MODULE_SECRET`) when it has one, else a
+ * random one it gives the module. The activation is signed.
+ */
 export class SonaraHarness {
-  readonly secret = randomBytes(24).toString("base64url");
+  readonly secret: string;
   readonly apiKey = `snr_test_${randomBytes(16).toString("base64url")}`;
 
-  private constructor(readonly module: Module) {}
+  private constructor(readonly module: Module) {
+    module.secret ??= randomBytes(24).toString("base64url"); // pre-shared, as an administrator would
+    this.secret = module.secret;
+  }
 
   static async create(module: Module, config: Record<string, unknown> = {}): Promise<SonaraHarness> {
     const harness = new SonaraHarness(module);
     const { status } = await harness.call("POST", "/activate", {
       module_id: module.id, secret: harness.secret, api_key: harness.apiKey, api_url: "http://sonara.test/api/v1",
       config, granted: [], scopes: [],
-    }, { signed: false });
+    });
     if (status !== 200) throw new Error("activation failed");
     return harness;
   }
@@ -97,52 +113,297 @@ interface Playlist {
   track_ids: string[];
 }
 
-/** A small in-memory Sonara API on localhost: tracks, search, playlists and now playing. */
+/** An event as Sonara sends it. */
+export interface MockEvent {
+  id: string;
+  type: string;
+  version: 1;
+  ts: string;
+  seq: number;
+  session_id: null;
+  payload: Record<string, unknown>;
+}
+
+export interface MockOptions {
+  apiKey?: string;
+  /** Seconds between heartbeats on event streams and WebSockets (Sonara: 25). */
+  heartbeatS?: number;
+  /** The reconnect delay the WebSocket's hello suggests, in milliseconds (Sonara: 1000). */
+  reconnectMs?: number;
+}
+
+interface Listener {
+  channels: Set<string>;
+  send(event: MockEvent): void;
+  drop(): void;
+}
+
+const channelOf = (type: string) => type.split(".", 1)[0] ?? "";
+const errorBody = (code: string, message: string) => ({ error: { code, message } });
+
+/**
+ * A small in-memory Sonara API on localhost: tracks, search, playlists, now playing, library scans, Inbox uploads,
+ * module analysis results, and real-time events. `emit()` records an event and sends it to every listener of its
+ * channel: `GET /api/v1/events` (server-sent events, with `since` / `Last-Event-ID` replay) and the WebSocket
+ * `/api/v1/ws` (hello, snapshot, subscribe with `since`, ping, events), both as Sonara speaks them. `channels` are the
+ * channels the key may read; `dropConnections()` cuts every live connection (to test reconnecting).
+ */
 export class MockSonara {
   tracks: Track[] = [];
   playlists = new Map<string, Playlist>();
   nowPlaying: Record<string, unknown> = { playing: false, status: "stopped", track: null, playback: null, device: null };
   requests: [string, string][] = [];
+  /** Every event emitted (replay uses the last 200). */
+  events: MockEvent[] = [];
+  channels = new Set<string>(CHANNELS);
+  scans: Record<string, unknown>[] = [];
+  uploads: { filename: string; batch: string; complete: boolean; data: Buffer }[] = [];
+  analysis = new Map<string, Record<string, unknown>>();
+  /** WebSocket subscribe messages, as received. */
+  subscriptions: Record<string, unknown>[] = [];
+  readonly heartbeatS: number;
+  readonly reconnectMs: number;
+  private seq = 0;
+  private readonly listeners = new Set<Listener>();
 
-  private constructor(private readonly server: Server, readonly apiKey: string) {}
+  private constructor(private readonly server: Server, readonly apiKey: string, options: MockOptions) {
+    this.heartbeatS = options.heartbeatS ?? 25;
+    this.reconnectMs = options.reconnectMs ?? 1000;
+  }
 
   get url(): string {
     return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
   }
 
-  static async start(apiKey = "snr_mock_key"): Promise<MockSonara> {
+  static async start(apiKeyOrOptions: string | MockOptions = "snr_mock_key"): Promise<MockSonara> {
+    const options: MockOptions = typeof apiKeyOrOptions === "string" ? { apiKey: apiKeyOrOptions } : apiKeyOrOptions;
     let mock: MockSonara | undefined;
-    const server = createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
-        const [path = "/", search = ""] = (req.url ?? "/").split("?");
-        mock!.requests.push([req.method ?? "GET", path]);
-        let status = 401;
-        let data: unknown = { error: { code: "unauthenticated", message: "Not signed in." } };
-        if (req.headers.authorization === `Bearer ${mock!.apiKey}`) {
-          const raw = Buffer.concat(chunks).toString("utf8");
-          [status, data] = mock!.route(req.method ?? "GET", path.replace(/^\/api\/v1/, ""), new URLSearchParams(search), raw ? JSON.parse(raw) : {});
-        }
-        const body = JSON.stringify(data);
-        res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
-        res.end(body);
-      });
-    });
+    const server = createServer((req, res) => mock!.onRequest(req, res));
+    server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => mock!.onUpgrade(req, socket, head));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    mock = new MockSonara(server, apiKey);
+    mock = new MockSonara(server, options.apiKey ?? "snr_mock_key", options);
     return mock;
   }
 
   stop(): Promise<void> {
+    for (const listener of [...this.listeners]) listener.drop();
+    this.server.closeAllConnections();
     return new Promise((resolve, reject) => this.server.close((error) => (error ? reject(error) : resolve())));
   }
 
+  /** Record an event and send it to the listeners of its channel. With `userId` it is a copy of someone's event as a
+   * module receives it (`payload.user_id`). */
+  emit(type: string, payload: Record<string, unknown> = {}, userId?: string): MockEvent {
+    const event: MockEvent = {
+      id: randomUUID().replaceAll("-", ""), type, version: 1, ts: new Date().toISOString(), seq: ++this.seq, session_id: null,
+      payload: userId === undefined ? { ...payload } : { ...payload, user_id: userId },
+    };
+    this.events.push(event);
+    for (const listener of this.listeners) if (listener.channels.has(channelOf(type))) listener.send(event);
+    return event;
+  }
+
+  /** Cut every open event stream and WebSocket, as a restart or a network failure would. */
+  dropConnections(): void {
+    for (const listener of [...this.listeners]) listener.drop();
+  }
+
+  /** (events after `since` in these channels, complete?) — incomplete when older ones were dropped. */
+  private since(since: number, channels: Set<string>): [MockEvent[], boolean] {
+    const kept = this.events.slice(-REPLAY);
+    const complete = !kept.length || kept[0]!.seq <= since + 1 || since >= this.seq;
+    return [kept.filter((e) => e.seq > since && channels.has(channelOf(e.type))), complete];
+  }
+
+  private allowed(wanted: Iterable<string>): Set<string> {
+    return new Set([...wanted].filter((c) => this.channels.has(c)));
+  }
+
+  private onRequest(req: IncomingMessage, res: ServerResponse): void {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const [path = "/", search = ""] = (req.url ?? "/").split("?");
+      this.requests.push([req.method ?? "GET", path]);
+      const reply = (status: number, data: unknown) => {
+        if (status === 204) {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        const body = JSON.stringify(data);
+        res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+        res.end(body);
+      };
+      if (req.headers.authorization !== `Bearer ${this.apiKey}`) {
+        reply(401, errorBody("unauthenticated", "Not signed in."));
+        return;
+      }
+      const route = path.replace(/^\/api\/v1/, "");
+      if (req.method === "GET" && route === "/events") {
+        this.eventStream(req, res, new URLSearchParams(search));
+        return;
+      }
+      const raw = Buffer.concat(chunks);
+      const type = req.headers["content-type"] ?? "";
+      const body = type.startsWith("multipart/form-data") ? parseForm(type, raw) : raw.length ? JSON.parse(raw.toString("utf8")) : {};
+      reply(...this.route(req.method ?? "GET", route, new URLSearchParams(search), body));
+    });
+  }
+
+  /** `GET /api/v1/events`: server-sent events, as Sonara sends them. */
+  private eventStream(req: IncomingMessage, res: ServerResponse, params: URLSearchParams): void {
+    const wanted = (params.get("channels") ?? "playback").split(",").map((c) => c.trim()).filter(Boolean);
+    const granted = this.allowed(wanted);
+    if (!granted.size) {
+      const body = JSON.stringify(errorBody("forbidden", "None of these channels are available to you."));
+      res.writeHead(403, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    const raw = params.get("since") ?? (req.headers["last-event-id"] as string | undefined);
+    const since = raw && /^\d+$/.test(raw) ? Number(raw) : null;
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+    const frame = (event: MockEvent) => `id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+    res.write("retry: 5000\n\n");
+    if (since !== null) {
+      const [missed, complete] = this.since(since, granted);
+      if (!complete) res.write(`event: resync\ndata: ${JSON.stringify({ seq: this.seq })}\n\n`);
+      for (const event of missed) res.write(frame(event));
+    }
+    const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), this.heartbeatS * 1000);
+    const listener: Listener = {
+      channels: granted,
+      send: (event) => res.write(frame(event)),
+      drop: () => {
+        clearInterval(heartbeat);
+        this.listeners.delete(listener);
+        res.end();
+        res.socket?.destroy();
+      },
+    };
+    this.listeners.add(listener);
+    res.on("close", () => {
+      clearInterval(heartbeat);
+      this.listeners.delete(listener);
+    });
+  }
+
+  /** `/api/v1/ws`: the WebSocket protocol of Sonara's api/events_api.py. */
+  private onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const refuse = (status: number, text: string) => {
+      socket.end(`HTTP/1.1 ${status} ${text}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+    };
+    const path = (req.url ?? "/").split("?")[0];
+    const key = req.headers["sec-websocket-key"];
+    if (path !== "/api/v1/ws" || typeof key !== "string" || req.headers["sec-websocket-version"] !== "13") return refuse(400, "Bad Request");
+    if (req.headers.authorization !== `Bearer ${this.apiKey}`) return refuse(401, "Unauthorized");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`);
+    const send = (message: unknown) => {
+      if (!socket.destroyed && socket.writable) socket.write(encodeFrame(OPCODES.text, Buffer.from(JSON.stringify(message)), false));
+    };
+    const reader = new FrameReader();
+    const messages = new MessageAssembler();
+    const heartbeat = setInterval(() => send({ type: "ping" }), this.heartbeatS * 1000);
+    const listener: Listener = {
+      channels: new Set(),
+      send,
+      drop: () => {
+        clearInterval(heartbeat);
+        this.listeners.delete(listener);
+        const code = Buffer.alloc(2);
+        code.writeUInt16BE(1012, 0);
+        if (!socket.destroyed && socket.writable) socket.end(encodeFrame(OPCODES.close, code, false));
+        setTimeout(() => socket.destroy(), 200).unref();
+      },
+    };
+    this.listeners.add(listener);
+    const done = () => {
+      clearInterval(heartbeat);
+      this.listeners.delete(listener);
+    };
+    socket.on("close", done);
+    socket.on("error", done);
+    const onData = (data: Buffer) => {
+      let frames;
+      try {
+        frames = reader.feed(data);
+      } catch {
+        socket.destroy();
+        return;
+      }
+      for (const frame of frames) {
+        const message = messages.add(frame);
+        if (!message) continue;
+        const [opcode, payload] = message;
+        if (opcode === OPCODES.close) {
+          done();
+          if (!socket.destroyed && socket.writable) socket.end(encodeFrame(OPCODES.close, payload.subarray(0, 2), false));
+          return;
+        }
+        if (opcode === OPCODES.ping) socket.write(encodeFrame(OPCODES.pong, payload, false));
+        else if (opcode === OPCODES.text) this.onSocketMessage(payload, listener, send);
+      }
+    };
+    socket.on("data", onData);
+    send({ type: "hello", version: 1, seq: this.seq, heartbeat_s: this.heartbeatS,
+      reconnect: { min_ms: this.reconnectMs, max_ms: Math.max(this.reconnectMs, 30_000) }, channels: [...this.channels].sort() });
+    send({ type: "snapshot", now_playing: this.channels.has("playback") ? this.nowPlaying : null });
+    if (head.length) onData(head);
+  }
+
+  private onSocketMessage(payload: Buffer, listener: Listener, send: (message: unknown) => void): void {
+    let message: unknown;
+    try {
+      message = payload.length <= 4096 ? JSON.parse(payload.toString("utf8")) : null;
+    } catch {
+      message = null;
+    }
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      send({ type: "error", code: "bad_message", message: "Messages are JSON objects." });
+      return;
+    }
+    const data = message as Record<string, unknown>;
+    if (data["type"] === "ping") send({ type: "pong" });
+    else if (data["type"] === "subscribe") {
+      this.subscriptions.push(data);
+      const wanted = new Set(((data["channels"] as unknown[] | undefined) ?? []).filter((c): c is string => typeof c === "string"));
+      const granted = this.allowed(wanted);
+      listener.channels = granted;
+      send({ type: "subscribed", channels: [...granted].sort(), denied: [...wanted].filter((c) => !granted.has(c)).sort() });
+      const since = data["since"];
+      if (typeof since === "number" && Number.isInteger(since) && since >= 0) {
+        const [missed, complete] = this.since(since, granted);
+        if (!complete) send({ type: "resync", seq: this.seq });
+        for (const event of missed) send(event);
+      }
+    } else send({ type: "error", code: "unknown_type", message: "Unknown message type." });
+  }
+
   route(method: string, path: string, params: URLSearchParams, body: Record<string, unknown>): [number, unknown] {
-    const notFound = (message: string): [number, unknown] => [404, { error: { code: "not_found", message } }];
+    const notFound = (message: string): [number, unknown] => [404, errorBody("not_found", message)];
+    const invalid = (field: string, problem: string): [number, unknown] =>
+      [422, { error: { code: "validation_error", message: "Invalid input.", details: { fields: { [field]: [problem] } } } }];
     if (method === "GET" && path === "/tracks") {
       const ids = params.getAll("ids");
       return [200, { items: this.tracks.filter((t) => !ids.length || ids.includes(t.id)), next_cursor: null }];
+    }
+    const analysis = /^\/tracks\/([^/]+)\/analysis\/(module|modules)$/.exec(path);
+    if (analysis) {
+      const trackId = analysis[1] ?? "";
+      if (method === "GET" && analysis[2] === "modules") {
+        const stored = this.analysis.get(trackId);
+        return [200, { items: stored ? [{ module_id: "mock", module: "Mock module", values: stored, conflicts: [] }] : [] }];
+      }
+      if (analysis[2] === "module" && (method === "PUT" || method === "DELETE")) {
+        if (!this.tracks.some((t) => t.id === trackId)) return notFound("Track not found.");
+        if (method === "DELETE") {
+          this.analysis.delete(trackId);
+          return [204, null];
+        }
+        this.analysis.set(trackId, { ...body });
+        return [200, { module_id: "mock", module: "Mock module", values: { ...body }, conflicts: [] }];
+      }
     }
     if (method === "GET" && path.startsWith("/tracks/")) {
       const found = this.tracks.find((t) => t.id === path.split("/")[2]);
@@ -166,6 +427,47 @@ export class MockSonara {
       playlist.track_ids.push(...ids);
       return [200, { added: ids.length }];
     }
+    if (method === "POST" && path === "/library/scan") {
+      const kind = body["kind"] ?? "incremental";
+      if (kind !== "incremental" && kind !== "full") return invalid("kind", "incremental or full");
+      const scan = { id: randomUUID(), root: body["root_id"] ? { id: body["root_id"] } : null, kind, state: "queued", trigger: "manual" };
+      this.scans.unshift(scan);
+      return [202, scan];
+    }
+    if (method === "GET" && path === "/library/scans") return [200, { items: this.scans.slice(0, Number(params.get("limit") ?? 20)) }];
+    if (method === "POST" && path === "/inbox/uploads") {
+      const file = body["file"] as { filename: string; data: Buffer } | undefined;
+      if (!file || typeof file !== "object" || !file.data?.length) return invalid("file", "required");
+      const batch = typeof body["batch"] === "string" && body["batch"] ? body["batch"] : "upload-mock";
+      const complete = String(body["complete"] ?? "true").toLowerCase() !== "false";
+      this.uploads.push({ filename: file.filename, batch, complete, data: file.data });
+      return [201, { path: `${batch}/${file.filename}`, batch, size_bytes: file.data.length, sha256: createHash("sha256").update(file.data).digest("hex"),
+        readiness: "stable", complete }];
+    }
     return notFound(`${method} ${path} is not mocked`);
   }
+}
+
+/** A multipart form: text fields as strings, files as `{ filename, data }`. */
+function parseForm(contentType: string, raw: Buffer): Record<string, unknown> {
+  const boundary = /boundary="?([^";]+)"?/.exec(contentType)?.[1];
+  const out: Record<string, unknown> = {};
+  if (!boundary) return out;
+  const marker = Buffer.from(`--${boundary}`);
+  let start = raw.indexOf(marker);
+  while (start >= 0) {
+    const next = raw.indexOf(marker, start + marker.length);
+    if (next < 0) break;
+    const part = raw.subarray(start + marker.length + 2, next - 2); // after "\r\n", before "\r\n"
+    const split = part.indexOf("\r\n\r\n");
+    if (split >= 0) {
+      const headers = part.subarray(0, split).toString("utf8");
+      const data = Buffer.from(part.subarray(split + 4));
+      const name = /[;\s]name="([^"]*)"/.exec(headers)?.[1];
+      const filename = /filename="([^"]*)"/.exec(headers)?.[1];
+      if (name !== undefined) out[name] = filename !== undefined ? { filename, data } : data.toString("utf8");
+    }
+    start = next;
+  }
+  return out;
 }

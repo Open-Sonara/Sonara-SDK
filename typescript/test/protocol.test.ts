@@ -66,3 +66,33 @@ test("manifest rules match the protocol description", () => {
   assert.deepEqual([...STATIC_FORBIDDEN], protocol.static.forbidden);
   assert.deepEqual([...STATIC_PERMISSIONS], protocol.static.permissions);
 });
+
+test("module data, settings panels and real-time sections match the protocol description", async () => {
+  const m = await import("../src/manifest.js");
+  const { CHANNELS } = await import("../src/testing.js");
+  assert.deepEqual([...m.PROVIDER_OPERATIONS], protocol.provider_operations);
+  const videos = protocol.music_videos;
+  assert.ok((m.PROVIDER_OPERATIONS as readonly string[]).includes(videos.operation));
+  assert.equal(videos.capability, "music_videos");
+  assert.deepEqual([[...m.MUSIC_VIDEO_HOSTS], [...m.VIDEO_KINDS], m.MAX_VIDEOS], [videos.hosts, videos.kinds, videos.max_videos]);
+  assert.deepEqual([...m.MODULE_ONLY_SCOPES], protocol.module_only_scopes);
+  const config = protocol.config_schema;
+  assert.equal(m.CONFIG_KEY.source, new RegExp(config.key_pattern).source);
+  assert.equal(m.MAX_CONFIG_FIELDS, config.max_fields);
+  assert.deepEqual([...m.CONFIG_FIELDS], config.fields);
+  assert.deepEqual([...m.CONFIG_FIELD_TYPES], protocol.config_field_types);
+  assert.deepEqual([m.CONFIG_LIMITS.title, m.CONFIG_LIMITS.description, m.CONFIG_LIMITS.enum, m.CONFIG_LIMITS.pattern],
+    [config.title_max, config.description_max, config.enum_max, config.pattern_max]);
+  assert.deepEqual({ ...m.CONFIG_LIMITS.maxLength }, config.max_length);
+  assert.deepEqual(protocol.settings_panels, { source: "optional", component: false, without_source: "config_schema" });
+  assert.deepEqual([...m.OPTIONAL_SOURCE_GROUPS], ["settings_panels"]);
+  assert.equal(protocol.activation.signed, true);
+  assert.equal(protocol.activation.pre_shared_secret, "SONARA_MODULE_SECRET");
+  assert.equal(protocol.activation.insecure_flag, "SONARA_INSECURE_ACTIVATION");
+  assert.equal(protocol.inbox_upload.path, "/api/v1/inbox/uploads");
+  assert.equal(protocol.analysis.path, "/api/v1/tracks/{track_id}/analysis/module");
+  assert.ok((m.PERMISSIONS as readonly string[]).includes(protocol.inbox_upload.needs));
+  assert.ok((m.PERMISSIONS as readonly string[]).includes(protocol.analysis.needs));
+  assert.deepEqual([protocol.realtime.websocket, protocol.realtime.sse], ["/api/v1/ws", "/api/v1/events"]);
+  assert.deepEqual([...CHANNELS], Object.keys(protocol.realtime.channels));
+});

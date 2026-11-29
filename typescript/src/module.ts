@@ -13,8 +13,16 @@
  *
  * Every request from Sonara is signed: `X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")`,
  * where `<path>` includes the query string (slot and marker requests carry `?album_id=…`, `?track_id=…`).
- * `handle()` refuses unsigned, stale (older than five minutes) or tampered requests with 401. The secret and API key
- * arrive with `POST /sonara/v1/activate` (or come from SONARA_MODULE_SECRET, SONARA_API_KEY and SONARA_API_URL).
+ * `handle()` refuses unsigned, stale (older than five minutes) or tampered requests with 401. The API key arrives with
+ * `POST /sonara/v1/activate` (or comes from SONARA_API_KEY and SONARA_API_URL).
+ *
+ * **Activation needs a shared secret.** `activate` is signed like every request, so the module must know the secret
+ * first — otherwise anyone who reached it before Sonara could take it over. Start the module with
+ * `SONARA_MODULE_SECRET` set to the secret in Sonara's connection details (the module's page), or start it with a
+ * secret of your own (`openssl rand -base64 32`) and give Sonara the same value: the "Module secret" field when
+ * registering, or `PUT /api/v1/modules/{id}/secret`. Without a secret, activation is refused (401). For local
+ * development only, `{ insecureActivation: true }` (or `SONARA_INSECURE_ACTIVATION=1`) accepts the first activation
+ * unsigned, as SDK 1.0 did.
  * With `assetsDir` set, `handleRaw()` and `serve()` answer `GET /sonara/v1/assets/<path>` with the custom
  * components' files (for manifests without `assets.base_url`).
  */
@@ -29,6 +37,13 @@ export { assetsFromFolder, readAsset } from "./assets.js";
 
 export const PREFIX = "/sonara/v1";
 export const MAX_SKEW_S = 300;
+export const ACTIVATION_HELP =
+  "No module secret, so Sonara's activation is refused. Start the module with SONARA_MODULE_SECRET set to the secret in " +
+  "the module's connection details in Sonara, or give Sonara this module's own secret (the Module secret field when " +
+  "registering, or PUT /api/v1/modules/{id}/secret). For local development only, SONARA_INSECURE_ACTIVATION=1 accepts " +
+  "the first activation unsigned.";
+
+const flag = (value: string | undefined): boolean => ["1", "true", "yes", "on"].includes((value ?? "").trim().toLowerCase());
 
 export function sign(secret: string, timestamp: string, method: string, path: string, body: Uint8Array | string): string {
   const mac = createHmac("sha256", secret);
@@ -142,6 +157,8 @@ export interface ModuleOptions {
   manifest?: Record<string, unknown> | object;
   /** A folder of custom component files, served at `GET /sonara/v1/assets/<path>` by `handleRaw()` and `serve()`. */
   assetsDir?: string | null;
+  /** Development only: accept the first activation unsigned when there is no secret (default: SONARA_INSECURE_ACTIVATION). */
+  insecureActivation?: boolean;
 }
 
 export class Module {
@@ -152,7 +169,9 @@ export class Module {
   version: string;
   manifest: object | undefined;
   assetsDir: string | null;
+  insecureActivation: boolean;
   config: Record<string, unknown> = {};
+  private explained = false;
   readonly state: Record<string, unknown> = {};
   private readonly hooks = new Map<string, ((event: HookEvent) => Awaitable<unknown>)[]>();
   private readonly pages = new Map<string, Handler>();
@@ -172,6 +191,14 @@ export class Module {
     this.version = options.version ?? "1.0.0";
     this.manifest = options.manifest;
     this.assetsDir = options.assetsDir ?? null;
+    this.insecureActivation = options.insecureActivation ?? flag(env["SONARA_INSECURE_ACTIVATION"]);
+  }
+
+  /** Say once, in the log, why activation is refused and how to fix it. */
+  private explain(): void {
+    if (this.explained) return;
+    this.explained = true;
+    console.warn(JSON.stringify({ level: "warning", message: ACTIVATION_HELP }));
   }
 
   // --- registration ----------------------------------------------------------------------------------------
@@ -190,7 +217,13 @@ export class Module {
     return this;
   }
 
-  /** `search_tracks`, `get_track`, `get_playlist`, `get_recommendations`… (see docs/MODULES.md). */
+  /**
+   * `search_tracks`, `get_track`, `get_playlist`, `get_recommendations`, `get_music_videos`… (see MODULES.md).
+   * `get_music_videos` (provider capability `music_videos`) gets `{ track: { title, artists, album, duration_ms, isrc,
+   * musicbrainz_recording_id }, limit }` and answers `{ videos: [{ url, title, channel?, duration_ms?, official?, kind?,
+   * confidence? }] }`: YouTube, Vimeo or Dailymotion addresses only. Sonara scores them like its own matches (never
+   * above `confidence`) and suggests them for review.
+   */
   provider(operation: string, fn: Handler): this {
     this.operations.set(operation, fn);
     return this;
@@ -233,7 +266,13 @@ export class Module {
     if (!target.startsWith(PREFIX)) return { status: 404, body: { error: "not found" } };
     const route = target.slice(PREFIX.length);
     const firstActivation = route === "/activate" && this.secret === null;
-    if (!firstActivation && (this.secret === null || !verify(this.secret, headers, method, path, body))) {
+    if (firstActivation && !this.insecureActivation) {
+      this.explain();
+      return { status: 401, body: { error: "no module secret: set SONARA_MODULE_SECRET (see the module's connection details)" } };
+    }
+    if (firstActivation) {
+      console.warn(JSON.stringify({ level: "warning", message: "accepting an unsigned activation (insecureActivation is on: for development only)" }));
+    } else if (this.secret === null || !verify(this.secret, headers, method, path, body)) {
       return { status: 401, body: { error: "bad signature" } };
     }
     let data: unknown = {};
@@ -335,6 +374,7 @@ export class Module {
 
   /** Run a small HTTP server (Node's `http` module). */
   serve(port = 8080, host = "0.0.0.0"): Server {
+    if (this.secret === null && !this.insecureActivation) this.explain();
     const server = createServer((req, res) => {
       const chunks: Buffer[] = [];
       let size = 0;

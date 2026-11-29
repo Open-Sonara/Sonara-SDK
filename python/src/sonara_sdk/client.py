@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Iterator
-from typing import Any, Self
+from pathlib import Path
+from typing import IO, Any, Self
 
 import httpx
 
@@ -47,11 +48,17 @@ class SonaraClient:
         self.close()
 
     def request(self, method: str, path: str, *, params: dict[str, Any] | None = None, json_body: Any = None,
-                retries: int = 2) -> Any:  # fmt: skip
-        """Send a request; 429 and 503 are retried (honoring ``Retry-After``)."""
+                retries: int = 2, files: dict[str, Any] | None = None, data: dict[str, Any] | None = None) -> Any:  # fmt: skip
+        """Send a request; 429 and 503 are retried (honoring ``Retry-After``). ``files`` and ``data`` send a
+        multipart form instead of JSON (file objects are rewound for a retry)."""
         url = self.api + "/" + path.lstrip("/")
         for attempt in range(retries + 1):
-            response = self._http.request(method, url, params=params, json=json_body)
+            if files and attempt:
+                for value in files.values():
+                    stream = value[1] if isinstance(value, tuple) else value
+                    if hasattr(stream, "seek"):
+                        stream.seek(0)
+            response = self._http.request(method, url, params=params, json=json_body, files=files, data=data)
             if response.status_code in (429, 503) and attempt < retries:
                 time.sleep(min(float(response.headers.get("Retry-After", "1") or 1), 30.0))
                 continue
@@ -121,6 +128,46 @@ class SonaraClient:
     def import_link(self, url: str, name: str | None = None) -> dict[str, Any]:
         """Start an import from a music link (needs the ``imports:write`` scope)."""
         return dict(self.post("integrations/import", {"url": url, "name": name}))
+
+    # --- for modules: scans, files for the Inbox, analysis results ----------------------------------------------
+    def start_scan(self, *, root_id: str | None = None, kind: str = "incremental") -> dict[str, Any]:
+        """Start a library scan (``incremental`` or ``full``; one library folder or all). Needs the
+        ``library:scan`` scope (modules: the ``library:scan`` permission). Answers the scan (``id``, ``state``…)."""
+        return dict(self.post("library/scan", {"root_id": root_id, "kind": kind}))
+
+    def scans(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Recent library scans, newest first (``library:scan``)."""
+        return list(self.get("library/scans", limit=limit)["items"])
+
+    def upload_to_inbox(self, file: str | Path | bytes | IO[bytes], *, filename: str | None = None,
+                        batch: str | None = None, complete: bool = True) -> dict[str, Any]:  # fmt: skip
+        """Hand an audio file to the Inbox, which sorts it into the library like any file put in the inbox folder
+        (``inbox:write`` scope; modules: the ``inbox:upload`` permission). ``file`` is a path, the bytes or an open
+        binary file (then give ``filename``). Files of one album share a ``batch``; ``complete=False`` until its last
+        file when the Inbox waits for a marker. Answers ``{path, batch, size_bytes, sha256, readiness, complete}``."""
+        form = {"complete": "true" if complete else "false"} | ({"batch": batch} if batch else {})
+        if isinstance(file, str | Path):
+            source = Path(file)
+            with source.open("rb") as stream:
+                return dict(self.request("POST", "inbox/uploads", files={"file": (filename or source.name, stream)},
+                                         data=form))  # fmt: skip
+        if not filename:
+            raise ValueError("filename: the file's name, with its extension (song.flac)")
+        return dict(self.request("POST", "inbox/uploads", files={"file": (filename, file)}, data=form))
+
+    def store_analysis(self, track_id: str, values: dict[str, Any]) -> dict[str, Any]:
+        """Store this module's analysis result for a track (``analysis:write``, modules only): ``bpm``, ``key``,
+        ``mode``, ``energy``, ``danceability``, ``valence``, ``acousticness``, ``instrumentalness``, ``speechiness``,
+        ``loudness_lufs``, ``confidence``, ``labels``, ``extra``. It replaces the module's previous result and never
+        changes Sonara's own analysis; the answer lists where they differ (``conflicts``)."""
+        return dict(self.put(f"tracks/{track_id}/analysis/module", values))
+
+    def remove_analysis(self, track_id: str) -> None:
+        self.delete(f"tracks/{track_id}/analysis/module")
+
+    def analysis_results(self, track_id: str) -> list[dict[str, Any]]:
+        """Every module's analysis result for a track (``library:read``)."""
+        return list(self.get(f"tracks/{track_id}/analysis/modules")["items"])
 
 
 def events(base_url: str, api_key: str, *, since: int | None = None, channels: list[str] | None = None,

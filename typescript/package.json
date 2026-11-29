@@ -30,6 +30,10 @@
       "default": "./dist/src/component.js"
     },
     "./component.js": "./component.js",
+    "./socket": {
+      "types": "./dist/src/socket.d.ts",
+      "default": "./dist/src/socket.js"
+    },
     "./testing": {
       "types": "./dist/src/testing.d.ts",
       "default": "./dist/src/testing.js"

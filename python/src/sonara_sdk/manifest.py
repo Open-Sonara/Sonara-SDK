@@ -18,13 +18,16 @@ ID = re.compile(r"^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$")
 SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
-               "recognition:audio", "users:read", "ui:custom_code"}  # fmt: skip
+               "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload",
+               "analysis:write", "notifications:read"}  # fmt: skip
+# Scopes only a module's service key gets (personal API keys can't use the endpoints behind them).
+MODULE_ONLY_SCOPES = ("analysis:write",)
 CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
                 "recognition_provider", "acquisition_provider", "library_scanner", "filesystem_integration",
                 "storage_integration", "notification_integration", "automation_integration", "ui_extension",
                 "audio_analysis", "recommendation_engine", "export_provider", "theme",
                 "authentication_integration"}  # fmt: skip
-UNSUPPORTED_CAPABILITIES = {"authentication_integration"}
+UNSUPPORTED_CAPABILITIES = {"authentication_integration", "storage_integration"}
 FRONTEND_KEYS = ("sidebar", "settings_panels", "dashboard_cards", "context_actions", "page_actions",
                  "import_providers", "discovery_sections", "metadata_fields", "rewind_cards", "right_panels",
                  "themes", "slots", "seek_bar_markers", "components")  # fmt: skip
@@ -32,7 +35,7 @@ EVENTS = {"track.discovered", "track.imported", "track.identification_requested"
           "track.analysis_completed", "track.duplicate_detected", "playlist.created", "playlist.updated",
           "playlist.sync_completed", "playback.started", "playback.completed", "discovery.requested",
           "library.scan_requested", "library.scan_completed", "download.requested", "download.completed",
-          "rewind.generated", "user.created", "system.started"}  # fmt: skip
+          "rewind.generated", "user.created", "system.started", "notification.created"}  # fmt: skip
 # static: no service at all, only interface items, custom components and their files.
 RUNTIMES = ("container", "remote", "static")
 # The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.
@@ -71,6 +74,28 @@ STATIC_FORBIDDEN = ("entrypoint", "events", "provider", "config_schema", *(f"fro
 STATIC_PERMISSIONS = ("ui:custom_code",)
 COMPONENT_HEIGHT = (40, 1200, 160)  # minimum, maximum, default (embeds)
 REFRESH_S = (30, 86400, 300)  # minimum, maximum, default
+# Where Sonara fetches content from the module: GET /sonara/v1/ui<source>.
+SOURCE = re.compile(r"^/[a-z0-9][a-z0-9/_.-]{0,100}$")
+# Settings panels: blocks from the module for each person (source), or without one the module's settings form
+# (config_schema) for administrators. Never a component.
+OPTIONAL_SOURCE_GROUPS = ("settings_panels",)
+# config_schema: the settings an administrator fills in (checked like the server checks them).
+CONFIG_KEY = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+MAX_CONFIG_FIELDS = 40
+CONFIG_FIELD_TYPES = ("string", "integer", "number", "boolean")
+CONFIG_FIELDS = ("type", "title", "description", "default", "enum", "minimum", "maximum", "max_length", "pattern",
+                 "secret", "required")  # fmt: skip
+CONFIG_TITLE_MAX, CONFIG_DESCRIPTION_MAX, CONFIG_ENUM_MAX, CONFIG_PATTERN_MAX = 80, 300, 50, 200
+CONFIG_MAX_LENGTH = (1, 10_000)
+# Provider operations (POST /sonara/v1/provider/<operation>).
+PROVIDER_OPERATIONS = ("search_tracks", "search_albums", "search_artists", "get_track", "get_album", "get_artist",
+                       "get_playlist", "get_recommendations", "get_preview", "get_music_videos")  # fmt: skip
+# get_music_videos (provider capability music_videos): videos on these services, which Sonara plays in their own
+# embedded players. Body {track: {title, artists, album, duration_ms, isrc, musicbrainz_recording_id}, limit};
+# answer {videos: [{url, title, channel?, duration_ms?, official?, kind?, confidence?}]}.
+MUSIC_VIDEO_HOSTS = ("youtube", "vimeo", "dailymotion")
+VIDEO_KINDS = ("official", "lyric", "live", "acoustic", "visualizer", "user", "alternate")
+MAX_VIDEOS = 10
 
 
 def asset_type(path: str) -> str | None:
@@ -139,7 +164,25 @@ class Manifest:
         problems += [f"frontend: unknown {k}" for k in self.frontend if k not in FRONTEND_KEYS]
         if self.events and "events:subscribe" not in self.permissions:
             problems.append("events need the events:subscribe permission")
-        return problems + self._ui_problems() + self._assets_problems()
+        return problems + self._config_problems() + self._ui_problems() + self._assets_problems()
+
+    def _config_problems(self) -> list[str]:
+        """``config_schema`` checked like the server checks it (keys, field types, lengths, limits, unknown keys)."""
+        schema: Any = self.config_schema
+        if not isinstance(schema, dict):
+            return ["config_schema: an object of settings"]
+        problems = []
+        if len(schema) > MAX_CONFIG_FIELDS:
+            problems.append(f"config_schema: at most {MAX_CONFIG_FIELDS} settings")
+        for key, spec in schema.items():
+            where = f"config_schema.{key}"
+            if not isinstance(key, str) or not CONFIG_KEY.fullmatch(key):
+                problems.append(f"config key {key!r}: lower case letters, digits and _")
+            if not isinstance(spec, dict):
+                problems.append(f"{where}: an object with type and title")
+                continue
+            problems += _config_field_problems(where, spec)
+        return problems
 
     def _items(self, group: str) -> list[dict[str, Any]]:
         return [i for i in self.frontend.get(group) or [] if isinstance(i, dict)]
@@ -214,6 +257,14 @@ class Manifest:
             problems.append("frontend.seek_bar_markers needs the playback:read permission")
         problems += [f"frontend.seek_bar_markers.{m.get('id')}: source is required" for m in markers
                      if not m.get("source")]  # fmt: skip
+        for group in OPTIONAL_SOURCE_GROUPS:
+            problems += [f"frontend.{group}.{i.get('id')}: settings panels take a source, not a component"
+                         for i in self._items(group) if i.get("component")]  # fmt: skip
+        for group in (*CONTENT_GROUPS, *SOURCE_ONLY_GROUPS, *OPTIONAL_SOURCE_GROUPS, "seek_bar_markers"):
+            for item in self._items(group):
+                source = item.get("source")
+                if source and (not isinstance(source, str) or not SOURCE.fullmatch(source)):
+                    problems.append(f"frontend.{group}.{item.get('id')}: source is a path like /cards/status")
         return problems
 
     def _assets_problems(self) -> list[str]:
@@ -238,6 +289,46 @@ class Manifest:
         if len(set(paths)) != len(paths):
             problems.append("assets.files: a file is listed twice")
         return problems
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _config_field_problems(where: str, spec: dict[str, Any]) -> list[str]:
+    """One setting of ``config_schema``: what the server's ConfigField refuses."""
+    problems = [f"{where}: unknown field {k}" for k in spec if k not in CONFIG_FIELDS]
+    if spec.get("type") not in CONFIG_FIELD_TYPES:
+        problems.append(f"{where}.type: one of {', '.join(CONFIG_FIELD_TYPES)}")
+    title = spec.get("title")
+    if not isinstance(title, str) or not 1 <= len(title.strip()) <= CONFIG_TITLE_MAX:
+        problems.append(f"{where}.title: 1-{CONFIG_TITLE_MAX} characters")
+    description = spec.get("description")
+    if description is not None and (
+        not isinstance(description, str) or len(description.strip()) > CONFIG_DESCRIPTION_MAX
+    ):
+        problems.append(f"{where}.description: at most {CONFIG_DESCRIPTION_MAX} characters")
+    enum = spec.get("enum")
+    if enum is not None and (
+        not isinstance(enum, list)
+        or len(enum) > CONFIG_ENUM_MAX
+        or not all(isinstance(v, str) or _number(v) for v in enum)
+    ):
+        problems.append(f"{where}.enum: a list of at most {CONFIG_ENUM_MAX} texts or numbers")
+    problems += [f"{where}.{bound}: a number" for bound in ("minimum", "maximum")
+                 if spec.get(bound) is not None and not _number(spec[bound])]  # fmt: skip
+    max_length = spec.get("max_length")
+    if max_length is not None and (
+        not _number(max_length) or not isinstance(max_length, int)
+        or not CONFIG_MAX_LENGTH[0] <= max_length <= CONFIG_MAX_LENGTH[1]
+    ):  # fmt: skip
+        problems.append(f"{where}.max_length: {CONFIG_MAX_LENGTH[0]}-{CONFIG_MAX_LENGTH[1]}")
+    pattern = spec.get("pattern")
+    if pattern is not None and (not isinstance(pattern, str) or len(pattern.strip()) > CONFIG_PATTERN_MAX):
+        problems.append(f"{where}.pattern: at most {CONFIG_PATTERN_MAX} characters")
+    problems += [f"{where}.{flag}: true or false" for flag in ("secret", "required")
+                 if flag in spec and not isinstance(spec[flag], bool)]  # fmt: skip
+    return problems
 
 
 def _walk(root: Path, problems: list[str]) -> list[Path]:
