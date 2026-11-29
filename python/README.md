@@ -3,10 +3,10 @@
 The Python SDK for [Sonara](https://github.com/Open-Sonara/Sonara). It covers three jobs:
 
 - **Calling the API.** `SonaraClient` works with an API key or a module's service key. Errors come back typed, and rate-limited calls are retried.
-- **Receiving events.** `events()` reads server-sent events and resumes where it left off after a reconnect.
+- **Receiving events.** `events()` reads server-sent events, and `socket_events()` the WebSocket (standard library only). Both resume where they left off after a reconnect.
 - **Writing modules.** `Module` handles signature checks, hooks, health, declarative UI pages, slots, seek bar markers, context actions, catalog provider and recognition operations, the files of custom components, and a small HTTP server that needs nothing outside the standard library. Recognition modules granted `recognition:audio` read the clip Sonara sends with `request.audio()`.
 
-It also includes manifest helpers, JSON logging, a mock Sonara server and a test harness. The `sonara-registry` tool publishes modules in a module directory.
+It also includes manifest helpers, JSON logging, a mock Sonara server (REST, server-sent events and WebSocket) and a test harness. The `sonara-registry` tool publishes modules in a module directory.
 
 Requires Python 3.11+ and `httpx`.
 
@@ -29,16 +29,30 @@ with SonaraClient("https://music.example.org", "snr_…") as sonara:
         print(error.status, error.code, error.fields)
 ```
 
-Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md).
+Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. Helpers for modules:
+
+```python
+sonara.start_scan(kind="incremental")  # library:scan
+sonara.upload_to_inbox("Album/01 Song.flac", batch="Album")  # inbox:upload: the Inbox sorts it in
+sonara.store_analysis(track_id, {"bpm": 121.5, "key": "A", "mode": "minor", "labels": ["ambient"]})  # analysis:write
+sonara.analysis_results(track_id)  # every module's result, with conflicts
+```
+
+Inbox uploads replace mounting the inbox folder into a module: Sonara checks the file (an audio type the Inbox imports, at most 2 GB) and processes it like any file in the folder. Analysis results are kept per module and never replace Sonara's own analysis. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md).
 
 ## Events
 
 ```python
-from sonara_sdk import events
+from sonara_sdk import events, socket_events
 
-for event in events("https://music.example.org", "snr_…", channels=["playback"]):
+for event in events("https://music.example.org", "snr_…", channels=["playback"]):  # server-sent events
+    print(event["type"], event["payload"])
+
+for event in socket_events("https://music.example.org", "snr_…", channels=["library"]):  # the WebSocket
     print(event["type"], event["payload"])
 ```
+
+`socket_events()` subscribes, skips `hello`, `snapshot`, `ping` and `pong`, yields events and `resync` (fetch the state again), and reconnects with the last `seq`, honoring the delays in the server's `hello`. `SonaraSocket` is the connection itself (`connect()`, `subscribe()`, `receive()`, `ping()`, `close()`). A key needs any channel's scope to open the socket; each channel then needs its own. A module's service key receives the library events (`library:read`), its own downloads, and the playback and playlist events of people who share their activity with modules, each with their `user_id`.
 
 ## A module
 
@@ -63,9 +77,15 @@ def status(request):
 module.serve(port=8080)
 ```
 
-Sonara signs every request it sends. `Module.handle` refuses requests that are unsigned, older than five minutes or changed in transit. The signature covers the request path **with its query string** (`/sonara/v1/ui/slots/facts?album_id=…`), so if you plug `handle()` into another web framework, pass it the raw path including the query. The module's secret, API key and configuration arrive on activation. With `manifest=` set, `GET /manifest.json` serves the manifest, so an administrator can register the module by its address. [Listening Journal](https://github.com/Open-Sonara/Sonara-Modules/tree/main/listening-journal) in Sonara-Modules is a complete module with tests and a Dockerfile.
+Sonara signs every request it sends. `Module.handle` refuses requests that are unsigned, older than five minutes or changed in transit. The signature covers the request path **with its query string** (`/sonara/v1/ui/slots/facts?album_id=…`), so if you plug `handle()` into another web framework, pass it the raw path including the query. The API key and configuration arrive on activation.
+
+**The secret is shared before activation.** Activation is signed too, so a module started without a secret refuses it (401) and says why in its log: otherwise whoever reached the module first could take it over. Either set `SONARA_MODULE_SECRET` to the secret in the module's connection details in Sonara, or start the module with a secret of your own (`openssl rand -base64 32`) and enter the same value in Sonara (the "Module secret" field when registering, or `PUT /api/v1/modules/{id}/secret`). For local development only, `Module(..., insecure_activation=True)` or `SONARA_INSECURE_ACTIVATION=1` accepts the first activation unsigned. With `manifest=` set, `GET /manifest.json` serves the manifest, so an administrator can register the module by its address. [Listening Journal](https://github.com/Open-Sonara/Sonara-Modules/tree/main/listening-journal) in Sonara-Modules is a complete module with tests and a Dockerfile.
 
 UI blocks: `heading`, `text`, `stats`, `list_` (with `item`), `table`, `tracks`, `badge`, `link`, `button`, `divider`, `chips`, `properties`, `progress`, `callout`, `albums`, `artists`, `input_` (a text field that runs a page action) and `columns` (two or three lists of blocks). See [User interface](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#user-interface).
+
+Music video modules (provider capability `music_videos`) answer `get_music_videos`: `{track: {title, artists, album, duration_ms, isrc, musicbrainz_recording_id}, limit}` → `{videos: [{url, title, channel?, duration_ms?, official?, kind?, confidence?}]}`, with YouTube, Vimeo or Dailymotion addresses. Sonara scores them like its own matches and suggests them for review.
+
+`Manifest.check()` checks `config_schema` like the server (keys, types, lengths, limits, unknown fields) and settings panels: with a `source`, the module's blocks for each person in Settings; without one, the module's settings form for administrators; never a component.
 
 ## Slots and seek bar markers
 
@@ -108,7 +128,7 @@ A module that only changes the interface can be **static**: `runtime="static"`, 
 ```python
 from sonara_sdk.testing import SonaraHarness, MockSonara
 
-harness = SonaraHarness(module, config={"greeting": "Hi"})  # signs requests like Sonara does
+harness = SonaraHarness(module, config={"greeting": "Hi"})  # shares a secret, then signs requests like Sonara does
 assert harness.hook("track.discovered", {"track_id": "t1"})[0] == 200
 page = harness.ui("/cards/status")
 facts = harness.ui("/slots/pressings", query={"album_id": "a1"})  # the query is signed with the path
@@ -117,7 +137,11 @@ status, headers, body = harness.asset("index.html")  # a file of assets_dir, as 
 with MockSonara() as sonara:  # a real HTTP server on localhost
     sonara.tracks.append({"id": "t1", "title": "Song", "artists": [{"name": "A"}]})
     client = SonaraClient(sonara.url, sonara.api_key)
+    sonara.emit("library.track_added", {"track_id": "t1"})  # to /api/v1/events and /api/v1/ws listeners
+    sonara.drop_connections()  # test reconnecting (since replays what was missed)
 ```
+
+`MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`) and analysis results (`sonara.analysis`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
 
 ## Publishing in a module directory
 

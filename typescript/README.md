@@ -8,7 +8,8 @@ The TypeScript and JavaScript SDK for [Sonara](https://github.com/Open-Sonara/So
 | `sonara-sdk/module` | Node | `Module`: signature checks, hooks, health, declarative UI pages, slots, seek bar markers, context actions, provider and recognition operations (`audioClip(request)` for modules granted `recognition:audio`), custom component files (`assetsFromFolder`, `assetsDir`), and an HTTP server |
 | `sonara-sdk/component` | Browsers, inside a custom component's frame | `connect()`: the bridge between a custom component and Sonara, with types for every message |
 | `component.js` | Browsers, as a classic `<script>` | The same bridge with no build step: `window.SonaraComponent.connect(handlers)` |
-| `sonara-sdk/testing` | Node | `SonaraHarness`, which calls a module the way Sonara does, and `MockSonara`, an in-memory API server on localhost |
+| `sonara-sdk/socket` | Node | `socketEvents()` and `SonaraSocket`: the real-time WebSocket with resume, no dependencies |
+| `sonara-sdk/testing` | Node | `SonaraHarness`, which calls a module the way Sonara does, and `MockSonara`, an in-memory API server on localhost with server-sent events and a WebSocket |
 | `sonara-sdk/log` | Node | JSON logging |
 
 ## Calling the API
@@ -25,7 +26,7 @@ try {
 }
 ```
 
-Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md). Don't put API keys in public web pages. For public pages, use the public profile and widget endpoints.
+Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. Helpers for modules: `startScan({ kind })` and `scans()` (`library:scan`), `uploadToInbox(file, filename, { batch, complete })` (`inbox:upload`: the Inbox checks the file and sorts it in like any file in the folder), `storeAnalysis(trackId, values)`, `removeAnalysis(trackId)` and `analysisResults(trackId)` (`analysis:write`: kept per module, never replacing Sonara's own analysis). An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md). Don't put API keys in public web pages. For public pages, use the public profile and widget endpoints.
 
 ## Events
 
@@ -36,7 +37,15 @@ const stop = new AbortController();
 for await (const event of events("https://music.example.org", "snr_…", { channels: ["playback"], signal: stop.signal })) {
   console.log(event.type, event.payload);
 }
+
+// Node: the WebSocket, with no dependencies
+import { socketEvents } from "sonara-sdk/socket";
+for await (const event of socketEvents("https://music.example.org", "snr_…", { channels: ["library"], signal: stop.signal })) {
+  console.log(event.type, event.payload);
+}
 ```
+
+`socketEvents()` subscribes, skips `hello`, `snapshot`, `ping` and `pong`, yields events and `resync` (fetch the state again), and reconnects with the last `seq`, honoring the delays in the server's `hello`. `SonaraSocket` is the connection itself (`connect()`, `subscribe()`, `receive()`, `ping()`, `close()`). A key needs any channel's scope to open the socket; each channel then needs its own. A module's service key receives library events (`library:read`), its own downloads, and the playback and playlist events of people who share their activity with modules, each with their `user_id`. Browsers use the standard `WebSocket` with the session cookie.
 
 ## A module
 
@@ -56,7 +65,11 @@ module.serve(8080);
 log.info("listening", { port: 8080 });
 ```
 
-Sonara signs every request it sends: `X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")`. `<path>` is the request path **with its query string** (`/sonara/v1/ui/slots/facts?album_id=…`), so if you call `handle()` from another web framework, pass it the raw path including the query. `handle()` refuses requests that are unsigned, older than five minutes or changed in transit. The module's secret, service key and configuration arrive on activation. With `manifest` set, `GET /manifest.json` serves it, so an administrator can register the module by its address.
+Sonara signs every request it sends: `X-Sonara-Signature: sha256=HMAC(secret, "<ts>.<METHOD>.<path>.<body>")`. `<path>` is the request path **with its query string** (`/sonara/v1/ui/slots/facts?album_id=…`), so if you call `handle()` from another web framework, pass it the raw path including the query. `handle()` refuses requests that are unsigned, older than five minutes or changed in transit. The service key and configuration arrive on activation.
+
+**The secret is shared before activation.** Activation is signed too, so a module started without a secret refuses it (401) and says why in its log: otherwise whoever reached the module first could take it over. Either set `SONARA_MODULE_SECRET` to the secret in the module's connection details in Sonara, or start the module with a secret of your own (`openssl rand -base64 32`) and enter the same value in Sonara (the "Module secret" field when registering, or `PUT /api/v1/modules/{id}/secret`). For local development only, `new Module(id, { insecureActivation: true })` or `SONARA_INSECURE_ACTIVATION=1` accepts the first activation unsigned.
+
+Music video modules (provider capability `music_videos`) answer `get_music_videos`: `{ track: { title, artists, album, duration_ms, isrc, musicbrainz_recording_id }, limit }` → `{ videos: [{ url, title, channel?, duration_ms?, official?, kind?, confidence? }] }`, with YouTube, Vimeo or Dailymotion addresses. Sonara scores them like its own matches and suggests them for review. `checkManifest` checks `config_schema` like the server, and settings panels: with a `source`, the module's blocks for each person in Settings; without one, the module's settings form for administrators; never a component. With `manifest` set, `GET /manifest.json` serves it, so an administrator can register the module by its address.
 
 UI blocks: `heading`, `text`, `stats`, `list` (with `item`), `table`, `tracks`, `badge`, `link`, `button`, `divider`, `chips`, `properties`, `progress`, `callout`, `albums`, `artists`, `input` (a text field that runs a page action) and `columns` (two or three lists of blocks). See [User interface](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#user-interface).
 
@@ -125,11 +138,15 @@ const page = await harness.ui("/cards/status");
 const facts = await harness.ui("/slots/pressings", undefined, { album_id: "a1" }); // the query is signed with the path
 const file = await harness.asset("index.html");                                    // { status, headers, body } from assetsDir
 
-const sonara = await MockSonara.start();
+const sonara = await MockSonara.start();               // or MockSonara.start({ heartbeatS, reconnectMs })
 sonara.tracks.push({ id: "t1", title: "Song", artists: [{ name: "A" }] });
 const client = new SonaraClient(sonara.url, { apiKey: sonara.apiKey });
+sonara.emit("library.track_added", { track_id: "t1" }); // to /api/v1/events and /api/v1/ws listeners
+sonara.dropConnections();                              // test reconnecting (since replays what was missed)
 await sonara.stop();
 ```
+
+`SonaraHarness.create()` shares a secret with the module first (its own when it has one), then activates it with a signed request. `MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`) and analysis results (`sonara.analysis`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
 
 ## Development
 

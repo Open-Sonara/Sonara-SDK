@@ -5,6 +5,12 @@ All notable changes to the Sonara SDKs. The format follows [Keep a Changelog](ht
 ## [Unreleased]
 
 ### Added
+- **Completing the module system (Sonara Phase 27):**
+  - Protocol synced: the `library:scan`, `inbox:upload`, `analysis:write` and `notifications:read` permissions, the `notification.created` event, the `get_music_videos` provider operation, optional `source` on settings panels, and `storage_integration` marked unavailable. The protocol tests also cover the new `music_videos`, `config_schema`, `settings_panels`, `module_only_scopes`, `activation`, `inbox_upload`, `analysis` and `realtime` sections.
+  - **WebSocket clients:** Python `socket_events()` and `SonaraSocket` (standard library only), TypeScript `socketEvents()` and `SonaraSocket` in `sonara-sdk/socket` (Node, no dependencies). They subscribe, yield events and `resync`, and reconnect with the last `seq`.
+  - **The mock server's events are real:** `MockSonara.emit()` sends events to `GET /api/v1/events` (server-sent events with `since` / `Last-Event-ID` replay, `resync` and heartbeats) and to the WebSocket `/api/v1/ws` (hello, snapshot, subscribe, ping), in both SDKs; `drop_connections()` / `dropConnections()` tests reconnecting. The Python mock's placeholder answer for `/events` is gone.
+  - Client helpers for modules: library scans (`start_scan` / `startScan`, `scans`), Inbox uploads (`upload_to_inbox` / `uploadToInbox`), and analysis results (`store_analysis`, `remove_analysis`, `analysis_results` / `storeAnalysis`, `removeAnalysis`, `analysisResults`). The mock servers answer them.
+  - `Manifest.check()` / `checkManifest` check `config_schema` like the server (key names, field types, title and description lengths, `enum`, `minimum`/`maximum`, `max_length`, `pattern`, booleans, unknown fields, at most 40 settings), `source` paths, and settings panels (an optional `source`, never a component).
 - The protocol description now carries more of the manifest rules (component file types and their content types, the file path pattern, embed heights, refresh limits, which groups take components, what a static module can't have), and both SDKs test their own rules against them. `check()` / `checkManifest()` also check embed heights and refresh limits, and refuse Rewind cards with a `component` (they're declarative only).
 - The `recognition:audio` permission: recognition modules granted it receive an MP3 clip with each request (`source: "library"` or `"microphone"`). Python `Request.audio()` and TypeScript `audioClip(request)` decode it.
 - **Customize everything (Sonara Phase 26):**
@@ -17,6 +23,7 @@ All notable changes to the Sonara SDKs. The format follows [Keep a Changelog](ht
   - Test harnesses: `ui(source, query=…)` and `asset(path)`.
 
 ### Changed
+- **Security: activation needs a shared secret.** A module started without a secret used to accept the first `POST /sonara/v1/activate` from anyone who reached it, unsigned. Now it refuses it (401) and logs how to fix it: set `SONARA_MODULE_SECRET` to the secret in Sonara's connection details, or give Sonara the module's own secret (the "Module secret" field when registering, or `PUT /api/v1/modules/{id}/secret`). For development only, Python `Module(..., insecure_activation=True)`, TypeScript `{ insecureActivation: true }` or `SONARA_INSECURE_ACTIVATION=1` restores the old behaviour, with a warning. `SonaraHarness` shares a secret with the module before activating it, so tests keep working unchanged.
 - **License:** the SDKs are now MIT (previously AGPL-3.0-or-later), so modules and tools built with them can use any license.
 - Moved out of the Sonara repository into its own repository: `python/`, `typescript/` and `protocol/`. The example module moved to [Open-Sonara/Sonara-Modules](https://github.com/Open-Sonara/Sonara-Modules).
 - Both SDKs test their permission, event, capability, interface-key and block-type lists, and the request signature, against `protocol/module-protocol-v1.json`. `scripts/sync_protocol.py` refreshes that file from Sonara.
