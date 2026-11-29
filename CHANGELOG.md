@@ -2,9 +2,11 @@
 
 All notable changes to the Sonara SDKs. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the SDKs use [Semantic Versioning](https://semver.org/). A major SDK version is tied to a Sonara API and module protocol version.
 
+
 ## [Unreleased]
 
 ### Added
+- The protocol description now carries more of the manifest rules (component file types and their content types, the file path pattern, embed heights, refresh limits, which groups take components, what a static module can't have), and both SDKs test their own rules against them. `check()` / `checkManifest()` also check embed heights and refresh limits, and refuse Rewind cards with a `component` (they're declarative only).
 - The `recognition:audio` permission: recognition modules granted it receive an MP3 clip with each request (`source: "library"` or `"microphone"`). Python `Request.audio()` and TypeScript `audioClip(request)` decode it.
 - **Customize everything (Sonara Phase 26):**
   - Protocol synced: the `ui:custom_code` permission, the `slots`, `seek_bar_markers` and `components` interface keys, the `static` runtime, the manifest's `assets` section, and eight new blocks. The protocol tests also cover slots, markers, component targets and capabilities, asset types and limits, and runtimes.

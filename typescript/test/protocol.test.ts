@@ -8,6 +8,7 @@ import {
   UNSUPPORTED_CAPABILITIES, ui,
 } from "../src/index.js";
 import { sign } from "../src/module.js";
+import { ASSET_PATH, COMPONENT_HEIGHT, CONTENT_GROUPS, REFRESH_S, SOURCE_ONLY_GROUPS, STATIC_FORBIDDEN, STATIC_PERMISSIONS } from "../src/manifest.js";
 
 // dist/test/protocol.test.js -> the repository's protocol/ folder
 const protocol = JSON.parse(readFileSync(new URL("../../../protocol/module-protocol-v1.json", import.meta.url), "utf8"));
@@ -52,4 +53,16 @@ test("signature vector", () => {
   assert.match(protocol.signature.path, /query string/);
   const v = protocol.signature.vector;
   assert.equal(sign(v.secret, v.timestamp, v.method, v.path, v.body), v.signature);
+});
+
+test("manifest rules match the protocol description", () => {
+  const components = protocol.components;
+  assert.deepEqual(ASSET_TYPES, components.asset_content_types);
+  assert.equal(ASSET_PATH.source, new RegExp(components.asset_path_pattern).source);
+  assert.deepEqual({ ...COMPONENT_HEIGHT }, components.height);
+  assert.deepEqual({ ...REFRESH_S }, protocol.refresh_s);
+  assert.deepEqual([...CONTENT_GROUPS], protocol.content_groups);
+  assert.deepEqual([...SOURCE_ONLY_GROUPS], protocol.source_only_groups);
+  assert.deepEqual([...STATIC_FORBIDDEN], protocol.static.forbidden);
+  assert.deepEqual([...STATIC_PERMISSIONS], protocol.static.permissions);
 });

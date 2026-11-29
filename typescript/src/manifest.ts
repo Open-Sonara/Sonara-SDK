@@ -201,9 +201,17 @@ export interface Manifest {
 
 const ID = /^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/;
 const SEMVER = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
-/** Items with content (a source or a component), and what a static module can't have (Sonara would call it). */
-const CONTENT_GROUPS = ["sidebar", "dashboard_cards", "discovery_sections", "rewind_cards", "right_panels", "slots"] as const;
-const SERVICE_GROUPS = ["context_actions", "page_actions", "import_providers", "seek_bar_markers", "settings_panels"] as const;
+/** Items with content: a source (blocks) or an embed component; Rewind cards take a source only. And what a static
+ * module can't have (Sonara would call it). All of these are in the protocol description (protocol/). */
+export const CONTENT_GROUPS = ["sidebar", "dashboard_cards", "discovery_sections", "right_panels", "slots"] as const;
+export const SOURCE_ONLY_GROUPS = ["rewind_cards"] as const;
+export const SERVICE_GROUPS = ["context_actions", "page_actions", "import_providers", "seek_bar_markers", "settings_panels"] as const;
+export const STATIC_FORBIDDEN = ["entrypoint", "events", "provider", "config_schema", ...SERVICE_GROUPS.map((g) => `frontend.${g}`)] as const;
+export const STATIC_PERMISSIONS = ["ui:custom_code"] as const;
+/** Minimum, maximum and default height of embed components, in pixels. */
+export const COMPONENT_HEIGHT = { minimum: 40, maximum: 1200, default: 160 } as const;
+/** Minimum, maximum and default refresh of content items, in seconds. */
+export const REFRESH_S = { minimum: 30, maximum: 86400, default: 300 } as const;
 
 const has = (list: readonly string[], value: unknown): boolean => typeof value === "string" && list.includes(value);
 const filled = (value: unknown): boolean =>
@@ -247,10 +255,11 @@ function staticProblems(manifest: Manifest): string[] {
     ["entrypoint", manifest.entrypoint], ["events", manifest.events], ["provider", manifest.provider],
     ["config_schema", manifest.config_schema], ...SERVICE_GROUPS.map((group) => [`frontend.${group}`, frontend[group]]),
   ] as [string, unknown][]).filter(([, value]) => filled(value)).map(([name]) => name);
-  for (const group of CONTENT_GROUPS)
+  for (const group of [...CONTENT_GROUPS, ...SOURCE_ONLY_GROUPS])
     for (const item of items(frontend, group)) if (item["source"]) used.push(`${String(item["id"])} (source)`);
   if (used.length) problems.push(`a static module has no service, so it can't have: ${used.join(", ")}`);
-  if ((manifest.permissions ?? []).some((p) => p !== "ui:custom_code")) problems.push("a static module can only ask for ui:custom_code");
+  if ((manifest.permissions ?? []).some((p) => !(STATIC_PERMISSIONS as readonly string[]).includes(p)))
+    problems.push(`a static module can only ask for ${STATIC_PERMISSIONS.join(", ")}`);
   if (manifest.assets && !manifest.assets.base_url)
     problems.push("assets.base_url: a static module's files are downloaded from an https address");
   return problems;
@@ -275,6 +284,9 @@ function uiProblems(manifest: Manifest, frontend: Frontend, permissions: readonl
       if (!has(COMPONENT_CAPABILITIES, capability)) problems.push(`${where}: unknown capability ${String(capability)}`);
     if (capabilities.includes("module.actions") && !frontend.page_actions?.length)
       problems.push(`${where}: module.actions needs frontend.page_actions`);
+    const height = component["height"] ?? COMPONENT_HEIGHT.default;
+    if (typeof height !== "number" || !Number.isInteger(height) || height < COMPONENT_HEIGHT.minimum || height > COMPONENT_HEIGHT.maximum)
+      problems.push(`${where}: height is ${COMPONENT_HEIGHT.minimum}-${COMPONENT_HEIGHT.maximum} pixels`);
   }
   const embeds = new Set(components.filter((c) => c["target"] === "embed").map((c) => c["id"]));
   for (const group of CONTENT_GROUPS) {
@@ -283,6 +295,17 @@ function uiProblems(manifest: Manifest, frontend: Frontend, permissions: readonl
       const shown = item["component"];
       if (Boolean(item["source"]) === Boolean(shown)) problems.push(`${where}: give either source (declarative content) or component`);
       else if (shown && !embeds.has(shown)) problems.push(`${where}: component '${String(shown)}' isn't an embed component of this module`);
+    }
+  }
+  for (const group of SOURCE_ONLY_GROUPS)
+    for (const item of items(frontend, group))
+      if (item["component"] || !item["source"]) problems.push(`frontend.${group}.${String(item["id"])}: these are declarative only (give a source)`);
+  for (const group of [...CONTENT_GROUPS, ...SOURCE_ONLY_GROUPS]) {
+    if (group === "sidebar") continue;
+    for (const item of items(frontend, group)) {
+      const refresh = item["refresh_s"] ?? REFRESH_S.default;
+      if (typeof refresh !== "number" || !Number.isInteger(refresh) || refresh < REFRESH_S.minimum || refresh > REFRESH_S.maximum)
+        problems.push(`frontend.${group}.${String(item["id"])}: refresh_s is ${REFRESH_S.minimum}-${REFRESH_S.maximum} seconds`);
     }
   }
   for (const slot of items(frontend, "slots")) {

@@ -62,9 +62,15 @@ ASSET_TYPES = {".css": "text/css; charset=utf-8", ".gif": "image/gif", ".html": 
 MAX_ASSET_FILES, MAX_ASSET_BYTES, MAX_ASSETS_TOTAL = 30, 2 * 1024 * 1024, 5 * 1024 * 1024
 ASSET_PATH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,80}){0,3}$")
 ASSET_BASE_URL = re.compile(r"^https://[^\s?#]{4,400}/$")
-# Items with content (a source or a component), and what a static module can't have (Sonara would call it).
-CONTENT_GROUPS = ("sidebar", "dashboard_cards", "discovery_sections", "rewind_cards", "right_panels", "slots")
+# Items with content: a source (blocks) or an embed component; Rewind cards take a source only. And what a static
+# module can't have (Sonara would call it). All of these are in the protocol description (protocol/).
+CONTENT_GROUPS = ("sidebar", "dashboard_cards", "discovery_sections", "right_panels", "slots")
+SOURCE_ONLY_GROUPS = ("rewind_cards",)
 SERVICE_GROUPS = ("context_actions", "page_actions", "import_providers", "seek_bar_markers", "settings_panels")
+STATIC_FORBIDDEN = ("entrypoint", "events", "provider", "config_schema", *(f"frontend.{g}" for g in SERVICE_GROUPS))
+STATIC_PERMISSIONS = ("ui:custom_code",)
+COMPONENT_HEIGHT = (40, 1200, 160)  # minimum, maximum, default (embeds)
+REFRESH_S = (30, 86400, 300)  # minimum, maximum, default
 
 
 def asset_type(path: str) -> str | None:
@@ -143,10 +149,11 @@ class Manifest:
         used = [name for name, value in (("entrypoint", self.entrypoint), ("events", self.events),
                                          ("provider", self.provider), ("config_schema", self.config_schema),
                                          *((f"frontend.{g}", self.frontend.get(g)) for g in SERVICE_GROUPS)) if value]  # fmt: skip
-        used += [f"{i.get('id')} (source)" for g in CONTENT_GROUPS for i in self._items(g) if i.get("source")]
+        used += [f"{i.get('id')} (source)" for g in (*CONTENT_GROUPS, *SOURCE_ONLY_GROUPS) for i in self._items(g)
+                 if i.get("source")]  # fmt: skip
         problems = [f"a static module has no service, so it can't have: {', '.join(used)}"] if used else []
-        if set(self.permissions) - {"ui:custom_code"}:
-            problems.append("a static module can only ask for ui:custom_code")
+        if set(self.permissions) - set(STATIC_PERMISSIONS):
+            problems.append(f"a static module can only ask for {', '.join(STATIC_PERMISSIONS)}")
         if self.assets is not None and not self.assets.get("base_url"):
             problems.append("assets.base_url: a static module's files are downloaded from an https address")
         return problems
@@ -174,6 +181,9 @@ class Manifest:
             problems += [f"{where}: unknown capability {c}" for c in capabilities if c not in COMPONENT_CAPABILITIES]
             if "module.actions" in capabilities and not self.frontend.get("page_actions"):
                 problems.append(f"{where}: module.actions needs frontend.page_actions")
+            height = component.get("height", COMPONENT_HEIGHT[2])
+            if not isinstance(height, int) or not COMPONENT_HEIGHT[0] <= height <= COMPONENT_HEIGHT[1]:
+                problems.append(f"{where}: height is {COMPONENT_HEIGHT[0]}-{COMPONENT_HEIGHT[1]} pixels")
         embeds = {c.get("id") for c in components if c.get("target") == "embed"}
         for group in CONTENT_GROUPS:
             for item in self._items(group):
@@ -182,6 +192,17 @@ class Manifest:
                     problems.append(f"{where}: give either source (declarative content) or component")
                 elif shown and shown not in embeds:
                     problems.append(f"{where}: component {shown!r} isn't an embed component of this module")
+        for group in SOURCE_ONLY_GROUPS:
+            for item in self._items(group):
+                if item.get("component") or not item.get("source"):
+                    problems.append(f"frontend.{group}.{item.get('id')}: these are declarative only (give a source)")
+        for group in (*CONTENT_GROUPS, *SOURCE_ONLY_GROUPS):
+            for item in self._items(group):
+                refresh = item.get("refresh_s", REFRESH_S[2])
+                if group != "sidebar" and (not isinstance(refresh, int) or not REFRESH_S[0] <= refresh <= REFRESH_S[1]):
+                    problems.append(
+                        f"frontend.{group}.{item.get('id')}: refresh_s is {REFRESH_S[0]}-{REFRESH_S[1]} seconds"
+                    )
         for slot in self._items("slots"):
             name = slot.get("slot")
             if name not in SLOTS:

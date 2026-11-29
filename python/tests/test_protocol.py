@@ -52,3 +52,19 @@ def test_signature_vector() -> None:
     assert "query string" in PROTOCOL["signature"]["path"]
     v = PROTOCOL["signature"]["vector"]
     assert sign(v["secret"], v["timestamp"], v["method"], v["path"], v["body"].encode()) == v["signature"]
+
+
+def test_rules_match_the_protocol() -> None:
+    from sonara_sdk import manifest as m
+
+    components = PROTOCOL["components"]
+    assert components["asset_content_types"] == m.ASSET_TYPES
+    assert m.ASSET_PATH.pattern == components["asset_path_pattern"]
+    height = components["height"]
+    assert (height["minimum"], height["maximum"], height["default"]) == m.COMPONENT_HEIGHT
+    refresh = PROTOCOL["refresh_s"]
+    assert (refresh["minimum"], refresh["maximum"], refresh["default"]) == m.REFRESH_S
+    assert list(m.CONTENT_GROUPS) == PROTOCOL["content_groups"]
+    assert list(m.SOURCE_ONLY_GROUPS) == PROTOCOL["source_only_groups"]
+    assert list(m.STATIC_FORBIDDEN) == PROTOCOL["static"]["forbidden"]
+    assert list(m.STATIC_PERMISSIONS) == PROTOCOL["static"]["permissions"]
