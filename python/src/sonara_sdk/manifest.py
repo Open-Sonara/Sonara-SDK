@@ -89,7 +89,7 @@ CONFIG_TITLE_MAX, CONFIG_DESCRIPTION_MAX, CONFIG_ENUM_MAX, CONFIG_PATTERN_MAX = 
 CONFIG_MAX_LENGTH = (1, 10_000)
 # Provider operations (POST /sonara/v1/provider/<operation>).
 PROVIDER_OPERATIONS = ("search_tracks", "search_albums", "search_artists", "get_track", "get_album", "get_artist",
-                       "get_playlist", "get_recommendations", "get_preview", "get_music_videos")  # fmt: skip
+                       "get_playlist", "get_recommendations", "get_preview", "get_tracklist", "get_music_videos")  # fmt: skip
 # get_music_videos (provider capability music_videos): videos on these services, which Sonara plays in their own
 # embedded players. Body {track: {title, artists, album, duration_ms, isrc, musicbrainz_recording_id}, limit};
 # answer {videos: [{url, title, channel?, duration_ms?, official?, kind?, confidence?}]}.

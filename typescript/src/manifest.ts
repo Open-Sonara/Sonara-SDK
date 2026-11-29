@@ -231,7 +231,7 @@ export const CONFIG_LIMITS = { title: 80, description: 300, enum: 50, pattern: 2
 /** Provider operations (`POST /sonara/v1/provider/<operation>`). */
 export const PROVIDER_OPERATIONS = [
   "search_tracks", "search_albums", "search_artists", "get_track", "get_album", "get_artist", "get_playlist",
-  "get_recommendations", "get_preview", "get_music_videos",
+  "get_recommendations", "get_preview", "get_tracklist", "get_music_videos",
 ] as const;
 /**
  * `get_music_videos` (provider capability `music_videos`): body `{ track: { title, artists, album, duration_ms, isrc,
