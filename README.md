@@ -28,6 +28,7 @@ For TypeScript, clone the repository and build the package (`cd typescript && np
 - [Sonara's docs/SDK.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/SDK.md) is the overview, and holds the versioning and deprecation policy.
 - [Sonara's docs/MODULES.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md) is the module protocol reference: requests, hooks, interface blocks, providers, recognition and the community module directory.
 - [Sonara's docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md) covers API keys, scopes and real-time events.
+- [Sonara's FLOW.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/FLOW.md) is the guide to Sonara Flow, the workflows modules can add triggers and actions to.
 
 ## Compatibility
 

@@ -25,12 +25,19 @@
  * unsigned, as SDK 1.0 did.
  * With `assetsDir` set, `handleRaw()` and `serve()` answer `GET /sonara/v1/assets/<path>` with the custom
  * components' files (for manifests without `assets.base_url`).
+ *
+ * Sonara Flow (workflows): `automationAction()` handles the actions workflows call (signed, like every request),
+ * `automationTrigger()` declares triggers and `fire()` fires them; see `automation.ts`.
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer, type Server } from "node:http";
 
 import { readAsset } from "./assets.js";
+import {
+  ActionError, actionAnswer, automationContext, type ActionRequest, type Automation, type AutomationAction,
+  type AutomationTrigger,
+} from "./automation.js";
 import { SonaraClient } from "./client.js";
 
 export { assetsFromFolder, readAsset } from "./assets.js";
@@ -147,6 +154,8 @@ const json = (status: number, body: unknown): RawResponse => ({
 
 type Awaitable<T> = T | Promise<T>;
 export type Handler = (request: ModuleRequest) => Awaitable<unknown>;
+/** Handles one workflow action call: returns its outputs (or `{ outputs, would }`), or throws `ActionError`. */
+export type ActionHandler = (request: ActionRequest) => Awaitable<unknown>;
 
 export interface ModuleOptions {
   secret?: string | null;
@@ -177,6 +186,8 @@ export class Module {
   private readonly pages = new Map<string, Handler>();
   private readonly actions = new Map<string, Handler>();
   private readonly operations = new Map<string, Handler>();
+  private readonly automationActions = new Map<string, { spec: AutomationAction; handler: ActionHandler }>();
+  private readonly automationTriggers = new Map<string, AutomationTrigger>();
   private identify: Handler | null = null;
   private healthCheck: (() => Awaitable<Record<string, unknown>>) | null = null;
   private readonly activated: ((body: Record<string, unknown>) => Awaitable<unknown>)[] = [];
@@ -227,6 +238,32 @@ export class Module {
   provider(operation: string, fn: Handler): this {
     this.operations.set(operation, fn);
     return this;
+  }
+
+  /**
+   * Declare a workflow action (`module.<module id>.<id>` in Sonara Flow) and handle its calls. `dry_run: true`
+   * promises the handler changes nothing when `request.dryRun` is set (test runs); without it Sonara skips the action
+   * in test runs. `automationManifest()` lists the declarations.
+   */
+  automationAction(id: string, spec: Omit<AutomationAction, "id">, handler: ActionHandler): this {
+    this.automationActions.set(id, { spec: { id, description: "", fields: [], produces: [], destructive: false, idempotent: false, dry_run: false, ...spec }, handler });
+    return this;
+  }
+
+  /** Declare a workflow trigger (`trigger.module.<module id>.<id>`); `fire()` fires it. */
+  automationTrigger(id: string, spec: Omit<AutomationTrigger, "id">): this {
+    this.automationTriggers.set(id, { id, description: "", produces: [], ...spec });
+    return this;
+  }
+
+  /** The manifest's `automation` section (needs the permissions `automation:triggers` and `automation:actions`). */
+  automationManifest(): Required<Automation> {
+    return { triggers: [...this.automationTriggers.values()], actions: [...this.automationActions.values()].map((a) => a.spec) };
+  }
+
+  /** Fire one of this module's workflow triggers (after activation). Pass `executionId` when an action call caused it. */
+  fire(trigger: string, payload: Record<string, unknown> = {}, options: { userId?: string; executionId?: string | null } = {}): Promise<Record<string, unknown>> {
+    return this.client().fireTrigger(trigger, payload, options);
   }
 
   recognize(fn: Handler): this {
@@ -366,10 +403,31 @@ export class Module {
       const handler = this.operations.get(route.slice("/provider/".length));
       return handler ? { status: 200, body: await handler(request) } : { status: 404, body: { error: "not supported" } };
     }
+    if (route.startsWith("/automation/actions/") && method === "POST") return this.automation(request, route.slice("/automation/actions/".length));
     if (route === "/recognition/identify" && method === "POST") {
       return this.identify ? { status: 200, body: await this.identify(request) } : { status: 404, body: { error: "not supported" } };
     }
     return { status: 404, body: { error: "not found" } };
+  }
+
+  private async automation(request: ModuleRequest, id: string): Promise<ModuleResponse> {
+    const found = this.automationActions.get(id);
+    if (!found) return { status: 404, body: { error: { code: "unknown_action", message: `No action '${id}'.`, retry: false } } };
+    const context = automationContext(request.body["context"]);
+    const config = request.body["config"];
+    const call: ActionRequest = {
+      action: id, config: config && typeof config === "object" && !Array.isArray(config) ? { ...(config as Record<string, unknown>) } : {},
+      context, dryRun: context.dry_run, test: context.test, executionId: context.execution_id, userId: context.user_id,
+      headers: request.headers,
+    };
+    // Sonara skips actions without dry-run support in test runs; never run them in one.
+    if (call.dryRun && !found.spec.dry_run) return { status: 200, body: { outputs: {}, would: `Run ${found.spec.label} (it doesn't support test runs)` } };
+    try {
+      return { status: 200, body: actionAnswer(await found.handler(call)) };
+    } catch (error) {
+      if (error instanceof ActionError) return { status: 200, body: error.toJSON() };
+      throw error;
+    }
   }
 
   /** Run a small HTTP server (Node's `http` module). */

@@ -7,11 +7,14 @@ harness.hook("track.discovered", {"track_id": "t1"})
 page = harness.ui("/cards/status")
 facts = harness.ui("/slots/facts", query={"album_id": "a1"})   # slot and marker requests carry their context
 status, headers, data = harness.asset("index.html")           # a file of Module(assets_dir=…)
+answer = harness.automation("tag", {"tag": "news"}, dry_run=True)   # a workflow action, as Sonara Flow calls it
 
 with MockSonara() as sonara:               # a real HTTP server on localhost
     sonara.tracks.append({"id": "t1", "title": "Song", "artists": [{"name": "A"}]})
     client = SonaraClient(sonara.url, sonara.api_key)
     sonara.emit("library.track_added", {"track_id": "t1"})   # to /api/v1/events (SSE) and /api/v1/ws listeners
+    sonara.triggers = {"new_episode"}                        # workflow triggers the module may fire
+    module.fire("new_episode", {"title": "Ep. 1"})           # recorded in sonara.fired
 """
 
 from __future__ import annotations
@@ -102,6 +105,19 @@ class SonaraHarness:
     def health(self) -> dict[str, Any]:
         return self.call("GET", "/health")[1]
 
+    def automation(self, action: str, config: dict[str, Any] | None = None, *, dry_run: bool = False,
+                   test: bool | None = None, user_id: str | None = "u1", scope: str = "personal",
+                   execution_id: str | None = None, attempt: int = 1) -> dict[str, Any]:  # fmt: skip
+        """Call a workflow action as Sonara Flow does (``POST /sonara/v1/automation/actions/<action>``): the answer,
+        ``{outputs, would?}`` or ``{error: {code, message, retry}}``. A dry run is a test run."""
+        context = {"execution_id": execution_id or uuid.uuid4().hex, "workflow_id": "w1", "node_id": "n1",
+                   "step_id": uuid.uuid4().hex, "attempt": attempt, "test": dry_run if test is None else test,
+                   "dry_run": dry_run, "scope": scope, "user_id": user_id}  # fmt: skip
+        status, data = self.call("POST", f"/automation/actions/{action}", {"action": action, "config": config or {},
+                                                                            "context": context}, user_id=user_id)  # fmt: skip
+        assert status in (200, 404), data
+        return data
+
 
 def _error(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:
     return status, {"error": {"code": code, "message": message}}
@@ -140,6 +156,9 @@ class MockSonara:
         self.scans: list[dict[str, Any]] = []
         self.uploads: list[dict[str, Any]] = []  # {filename, batch, complete, data}
         self.analysis: dict[str, dict[str, Any]] = {}  # track id -> values the module stored
+        # Sonara Flow: the triggers the module may fire (None: any) and the events it fired, as received
+        self.triggers: set[str] | None = None
+        self.fired: list[dict[str, Any]] = []
         self.subscriptions: list[dict[str, Any]] = []  # WebSocket subscribe messages, as received
         self.requests: list[tuple[str, str]] = []
         self._seq = 0
@@ -458,7 +477,33 @@ class MockSonara:
             return 200, {"items": self.scans[: int((params.get("limit") or ["20"])[0])]}
         if method == "POST" and path == "/inbox/uploads":
             return self._upload(body)
+        if method == "POST" and path == "/modules/self/automation/events":
+            return self._fire(body)
         return _error(404, "not_found", f"{method} {path} is not mocked")
+
+    def _fire(self, body: Any) -> tuple[int, Any]:
+        """``POST /api/v1/modules/self/automation/events``, checked like Sonara checks it."""
+        from sonara_sdk import automation
+
+        body = body if isinstance(body, dict) else {}
+        trigger, payload = body.get("trigger"), body.get("payload", {})
+        fields: dict[str, list[str]] = {}
+        if not isinstance(trigger, str) or (self.triggers is not None and trigger not in self.triggers):
+            fields["trigger"] = [f"{trigger!r} isn't one of the triggers in the module's manifest"]
+        if not isinstance(payload, dict):
+            fields["payload"] = ["a JSON object"]
+        elif reserved := [k for k in automation.RESERVED_PAYLOAD_KEYS if k in payload]:
+            fields["payload"] = [f"{', '.join(reserved)}: set by Sonara, not by the module"]
+        if fields:
+            return 422, {"error": {"code": "validation_error", "message": "Invalid input.",
+                                   "details": {"fields": fields}}}  # fmt: skip
+        if len(json.dumps(payload).encode()) > automation.MAX_PAYLOAD_BYTES:
+            return _error(413, "payload_too_large", "A trigger's payload can be at most 64 KB.")
+        event = {"event_id": uuid.uuid4().hex, "trigger": trigger, "payload": payload,
+                 "user_id": body.get("user_id"), "execution_id": body.get("execution_id")}  # fmt: skip
+        self.fired.append(event)
+        return 202, {"accepted": True, "event_id": event["event_id"], "listening": True,
+                     "trigger": f"trigger.module.mock.{trigger}"}  # fmt: skip
 
     def _upload(self, form: Any) -> tuple[int, Any]:
         file = form.get("file") if isinstance(form, dict) else None

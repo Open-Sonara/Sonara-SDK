@@ -6,11 +6,14 @@
  * await harness.hook("track.discovered", { track_id: "t1" });
  * await harness.ui("/slots/facts", undefined, { album_id: "a1" }); // slot and marker requests carry their context
  * const file = await harness.asset("index.html");          // a file of new Module(id, { assetsDir })
+ * const answer = await harness.automation("tag", { tag: "news" }, { dryRun: true }); // a workflow action
  *
  * const sonara = await MockSonara.start();                 // a real HTTP server on localhost
  * sonara.tracks.push({ id: "t1", title: "Song", artists: [{ name: "A" }] });
  * const client = new SonaraClient(sonara.url, { apiKey: sonara.apiKey });
  * sonara.emit("library.track_added", { track_id: "t1" }); // to /api/v1/events (SSE) and /api/v1/ws listeners
+ * sonara.triggers = new Set(["new_episode"]);             // workflow triggers the module may fire
+ * await module.fire("new_episode", { title: "Ep. 1" });    // recorded in sonara.fired
  * await sonara.stop();
  * ```
  */
@@ -20,6 +23,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 
+import { AUTOMATION_MAX_PAYLOAD_BYTES, AUTOMATION_RESERVED_PAYLOAD_KEYS } from "./automation.js";
 import type { Track } from "./client.js";
 import { PREFIX, sign, type Module, type RawResponse } from "./module.js";
 import { FrameReader, MessageAssembler, OPCODES, acceptKey, encodeFrame } from "./socket.js";
@@ -105,6 +109,22 @@ export class SonaraHarness {
   async health(): Promise<any> {
     return (await this.call("GET", "/health")).body;
   }
+
+  /**
+   * Call a workflow action as Sonara Flow does (`POST /sonara/v1/automation/actions/<action>`): the answer,
+   * `{ outputs, would? }` or `{ error: { code, message, retry } }`. A dry run is a test run.
+   */
+  async automation(action: string, config: Record<string, unknown> = {}, options: { dryRun?: boolean; test?: boolean; userId?: string | null;
+    scope?: string; executionId?: string; attempt?: number } = {}): Promise<any> {
+    const userId = options.userId === undefined ? "u1" : options.userId;
+    const context = {
+      execution_id: options.executionId ?? randomUUID(), workflow_id: "w1", node_id: "n1", step_id: randomUUID(), attempt: options.attempt ?? 1,
+      test: options.test ?? options.dryRun ?? false, dry_run: options.dryRun ?? false, scope: options.scope ?? "personal", user_id: userId,
+    };
+    const { status, body } = await this.call("POST", `/automation/actions/${action}`, { action, config, context }, { userId: userId ?? undefined });
+    if (status !== 200 && status !== 404) throw new Error(`automation ${action}: ${status} ${JSON.stringify(body)}`);
+    return body;
+  }
 }
 
 interface Playlist {
@@ -159,6 +179,9 @@ export class MockSonara {
   scans: Record<string, unknown>[] = [];
   uploads: { filename: string; batch: string; complete: boolean; data: Buffer }[] = [];
   analysis = new Map<string, Record<string, unknown>>();
+  /** Sonara Flow: the triggers the module may fire (null: any) and the events it fired, as received. */
+  triggers: Set<string> | null = null;
+  fired: { event_id: string; trigger: string; payload: Record<string, unknown>; user_id: string | null; execution_id: string | null }[] = [];
   /** WebSocket subscribe messages, as received. */
   subscriptions: Record<string, unknown>[] = [];
   readonly heartbeatS: number;
@@ -444,7 +467,28 @@ export class MockSonara {
       return [201, { path: `${batch}/${file.filename}`, batch, size_bytes: file.data.length, sha256: createHash("sha256").update(file.data).digest("hex"),
         readiness: "stable", complete }];
     }
+    if (method === "POST" && path === "/modules/self/automation/events") return this.fire(body);
     return notFound(`${method} ${path} is not mocked`);
+  }
+
+  /** `POST /api/v1/modules/self/automation/events`, checked like Sonara checks it. */
+  private fire(body: Record<string, unknown>): [number, unknown] {
+    const trigger = body["trigger"];
+    const payload = body["payload"] ?? {};
+    const fields: Record<string, string[]> = {};
+    if (typeof trigger !== "string" || (this.triggers !== null && !this.triggers.has(trigger)))
+      fields["trigger"] = [`'${String(trigger)}' isn't one of the triggers in the module's manifest`];
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) fields["payload"] = ["a JSON object"];
+    else {
+      const reserved = AUTOMATION_RESERVED_PAYLOAD_KEYS.filter((k) => k in (payload as Record<string, unknown>));
+      if (reserved.length) fields["payload"] = [`${reserved.join(", ")}: set by Sonara, not by the module`];
+    }
+    if (Object.keys(fields).length) return [422, { error: { code: "validation_error", message: "Invalid input.", details: { fields } } }];
+    if (Buffer.byteLength(JSON.stringify(payload)) > AUTOMATION_MAX_PAYLOAD_BYTES) return [413, errorBody("payload_too_large", "A trigger's payload can be at most 64 KB.")];
+    const event = { event_id: randomUUID(), trigger: String(trigger), payload: payload as Record<string, unknown>,
+      user_id: (body["user_id"] as string | undefined) ?? null, execution_id: (body["execution_id"] as string | undefined) ?? null };
+    this.fired.push(event);
+    return [202, { accepted: true, event_id: event.event_id, listening: true, trigger: `trigger.module.mock.${event.trigger}` }];
   }
 }
 

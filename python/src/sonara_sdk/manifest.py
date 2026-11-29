@@ -19,9 +19,9 @@ SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
                "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload",
-               "analysis:write", "notifications:read"}  # fmt: skip
+               "analysis:write", "notifications:read", "automation:triggers", "automation:actions"}  # fmt: skip
 # Scopes only a module's service key gets (personal API keys can't use the endpoints behind them).
-MODULE_ONLY_SCOPES = ("analysis:write",)
+MODULE_ONLY_SCOPES = ("analysis:write", "automation:events")
 CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
                 "recognition_provider", "acquisition_provider", "library_scanner", "filesystem_integration",
                 "storage_integration", "notification_integration", "automation_integration", "ui_extension",
@@ -70,7 +70,8 @@ ASSET_BASE_URL = re.compile(r"^https://[^\s?#]{4,400}/$")
 CONTENT_GROUPS = ("sidebar", "dashboard_cards", "discovery_sections", "right_panels", "slots")
 SOURCE_ONLY_GROUPS = ("rewind_cards",)
 SERVICE_GROUPS = ("context_actions", "page_actions", "import_providers", "seek_bar_markers", "settings_panels")
-STATIC_FORBIDDEN = ("entrypoint", "events", "provider", "config_schema", *(f"frontend.{g}" for g in SERVICE_GROUPS))
+STATIC_FORBIDDEN = ("entrypoint", "events", "provider", "config_schema", *(f"frontend.{g}" for g in SERVICE_GROUPS),
+                    "automation")  # fmt: skip
 STATIC_PERMISSIONS = ("ui:custom_code",)
 COMPONENT_HEIGHT = (40, 1200, 160)  # minimum, maximum, default (embeds)
 REFRESH_S = (30, 86400, 300)  # minimum, maximum, default
@@ -128,6 +129,8 @@ class Manifest:
     network: dict[str, Any] = field(default_factory=dict)
     hooks: dict[str, Any] = field(default_factory=dict)
     assets: dict[str, Any] | None = None  # {base_url?, files: [{path, sha256}]}; see assets_from_folder()
+    # Sonara Flow: {triggers: [...], actions: [...]}; Module.automation_manifest() builds it (sonara_sdk.automation)
+    automation: dict[str, Any] | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> Manifest:
@@ -164,7 +167,10 @@ class Manifest:
         problems += [f"frontend: unknown {k}" for k in self.frontend if k not in FRONTEND_KEYS]
         if self.events and "events:subscribe" not in self.permissions:
             problems.append("events need the events:subscribe permission")
-        return problems + self._config_problems() + self._ui_problems() + self._assets_problems()
+        from sonara_sdk import automation
+
+        return (problems + self._config_problems() + self._ui_problems() + self._assets_problems()
+                + automation.check(self.automation, self.permissions))  # fmt: skip
 
     def _config_problems(self) -> list[str]:
         """``config_schema`` checked like the server checks it (keys, field types, lengths, limits, unknown keys)."""
@@ -191,7 +197,8 @@ class Manifest:
         """A static module has no service: nothing may need Sonara to call it."""
         used = [name for name, value in (("entrypoint", self.entrypoint), ("events", self.events),
                                          ("provider", self.provider), ("config_schema", self.config_schema),
-                                         *((f"frontend.{g}", self.frontend.get(g)) for g in SERVICE_GROUPS)) if value]  # fmt: skip
+                                         *((f"frontend.{g}", self.frontend.get(g)) for g in SERVICE_GROUPS),
+                                         ("automation", self.automation)) if value]  # fmt: skip
         used += [f"{i.get('id')} (source)" for g in (*CONTENT_GROUPS, *SOURCE_ONLY_GROUPS) for i in self._items(g)
                  if i.get("source")]  # fmt: skip
         problems = [f"a static module has no service, so it can't have: {', '.join(used)}"] if used else []

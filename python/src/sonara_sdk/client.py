@@ -162,6 +162,19 @@ class SonaraClient:
         changes Sonara's own analysis; the answer lists where they differ (``conflicts``)."""
         return dict(self.put(f"tracks/{track_id}/analysis/module", values))
 
+    def fire_trigger(self, trigger: str, payload: dict[str, Any] | None = None, *, user_id: str | None = None,
+                     execution_id: str | None = None) -> dict[str, Any]:  # fmt: skip
+        """Fire one of the calling module's workflow triggers (Sonara Flow; modules granted ``automation:triggers``):
+        ``{accepted, event_id, listening, trigger}``. ``user_id`` makes it an event about that person (only their
+        workflows receive it, and only when they share their activity with modules); ``execution_id`` names the run
+        whose action call caused it (loop protection). At most 120 a minute per module."""
+        body: dict[str, Any] = {"trigger": trigger, "payload": payload or {}}
+        if user_id is not None:
+            body["user_id"] = user_id
+        if execution_id is not None:
+            body["execution_id"] = execution_id
+        return dict(self.post("modules/self/automation/events", body))
+
     def remove_analysis(self, track_id: str) -> None:
         self.delete(f"tracks/{track_id}/analysis/module")
 

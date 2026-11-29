@@ -14,6 +14,10 @@
 
     module.serve(port=8080)   # or plug module.handle() (JSON) or module.handle_raw() into any HTTP framework
 
+Sonara Flow (workflows): :meth:`Module.automation_action` handles the actions workflows call (signed, like every
+request), :meth:`Module.automation_trigger` declares triggers and :meth:`Module.fire` fires them; see
+:mod:`sonara_sdk.automation`.
+
 With ``manifest=`` set, ``GET /manifest.json`` serves it (unsigned, like any public document), so administrators
 can register the module by its address: ``http://hello:8080/manifest.json``. With ``assets_dir=`` set, the module
 serves its custom components' files at ``GET /sonara/v1/assets/<path>`` (for manifests without ``assets.base_url``).
@@ -48,6 +52,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl
 
+from sonara_sdk import automation as flow
 from sonara_sdk.manifest import ASSET_PATH, asset_type
 
 logger = logging.getLogger("sonara_sdk.module")
@@ -146,6 +151,8 @@ class Module:
     _ui: dict[str, Handler] = field(default_factory=dict)
     _actions: dict[str, Handler] = field(default_factory=dict)
     _provider: dict[str, Handler] = field(default_factory=dict)
+    _automation_actions: dict[str, tuple[dict[str, Any], flow.ActionHandler]] = field(default_factory=dict)
+    _automation_triggers: dict[str, dict[str, Any]] = field(default_factory=dict)
     _identify: Handler | None = None
     _health: Callable[[], dict[str, Any]] | None = None
     _on_activate: list[Callable[[dict[str, Any]], Any]] = field(default_factory=list)
@@ -187,6 +194,53 @@ class Module:
             return fn
 
         return register
+
+    def automation_action(self, action_id: str, *, label: str, description: str = "",
+                          fields: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+                          produces: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (), destructive: bool = False,
+                          idempotent: bool = False, permission: str | None = None, scopes: list[str] | None = None,
+                          dry_run: bool = False, timeout_ms: int | None = None,
+                          ) -> Callable[[flow.ActionHandler], flow.ActionHandler]:  # fmt: skip
+        """Declare a workflow action (``module.<module id>.<action_id>`` in Sonara Flow) and handle its calls.
+
+        The handler gets an :class:`~sonara_sdk.automation.ActionRequest` and returns its outputs (a dict or an
+        :class:`~sonara_sdk.automation.ActionResult`), or raises :class:`~sonara_sdk.automation.ActionError`.
+        ``dry_run=True`` promises the handler changes nothing when ``request.dry_run`` is set (test runs); without
+        it Sonara skips the action in test runs. :meth:`automation_manifest` lists the declarations."""
+        spec: dict[str, Any] = {"id": action_id, "label": label, "description": description,
+                                "fields": [dict(f) for f in fields], "produces": [dict(p) for p in produces],
+                                "destructive": destructive, "idempotent": idempotent, "dry_run": dry_run}  # fmt: skip
+        if permission is not None:
+            spec["permission"] = permission
+        if scopes is not None:
+            spec["scopes"] = list(scopes)
+        if timeout_ms is not None:
+            spec["timeout_ms"] = timeout_ms
+
+        def register(fn: flow.ActionHandler) -> flow.ActionHandler:
+            self._automation_actions[action_id] = (spec, fn)
+            return fn
+
+        return register
+
+    def automation_trigger(self, trigger_id: str, *, label: str, description: str = "",
+                           produces: list[dict[str, Any]] | tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:  # fmt: skip
+        """Declare a workflow trigger (``trigger.module.<module id>.<trigger_id>``); :meth:`fire` fires it."""
+        spec = {"id": trigger_id, "label": label, "description": description, "produces": [dict(p) for p in produces]}
+        self._automation_triggers[trigger_id] = spec
+        return spec
+
+    def automation_manifest(self) -> dict[str, Any]:
+        """The manifest's ``automation`` section for the declared triggers and actions (needs the permissions
+        ``automation:triggers`` and ``automation:actions``)."""
+        return {"triggers": [dict(t) for t in self._automation_triggers.values()],
+                "actions": [dict(spec) for spec, _ in self._automation_actions.values()]}  # fmt: skip
+
+    def fire(self, trigger: str, payload: dict[str, Any] | None = None, *, user_id: str | None = None,
+             execution_id: str | None = None) -> dict[str, Any]:  # fmt: skip
+        """Fire one of this module's workflow triggers (after activation; needs ``automation:triggers``). Pass
+        ``execution_id`` (``request.execution_id``) when an action call caused the event."""
+        return dict(self.client().fire_trigger(trigger, payload, user_id=user_id, execution_id=execution_id))
 
     def recognize(self, fn: Handler) -> Handler:
         self._identify = fn
@@ -324,9 +378,26 @@ class Module:
         if route.startswith("/provider/") and request.method == "POST":
             handler = self._provider.get(route[len("/provider/") :])
             return (200, _plain(handler(request))) if handler else (404, {"error": "not supported"})
+        if route.startswith("/automation/actions/") and request.method == "POST":
+            return self._automation(request, route[len("/automation/actions/") :])
         if route == "/recognition/identify" and request.method == "POST":
             return (200, _plain(self._identify(request))) if self._identify else (404, {"error": "not supported"})
         return 404, {"error": "not found"}
+
+    def _automation(self, request: Request, action_id: str) -> tuple[int, dict[str, Any]]:
+        found = self._automation_actions.get(action_id)
+        if found is None:
+            return 404, {"error": {"code": "unknown_action", "message": f"No action {action_id!r}.", "retry": False}}
+        spec, handler = found
+        call = flow.ActionRequest(action=action_id, config=dict(request.body.get("config") or {}),
+                                  context=flow.AutomationContext.from_dict(request.body.get("context")),
+                                  headers=request.headers)  # fmt: skip
+        if call.dry_run and not spec.get("dry_run"):  # Sonara skips these in test runs; never run them in one
+            return 200, {"outputs": {}, "would": f"Run {spec['label']} (it doesn't support test runs)"}
+        try:
+            return 200, flow.answer(handler(call))
+        except flow.ActionError as exc:
+            return 200, exc.to_dict()
 
     def serve(self, host: str = "0.0.0.0", port: int = 8080) -> None:
         """Run a small threaded HTTP server (standard library only)."""

@@ -5,6 +5,9 @@
  * - `events()`: server-sent events (`/api/v1/events`) as an async iterator, resuming with `since`.
  * - `sonara-sdk/socket`: the real-time WebSocket (`/api/v1/ws`) for Node, with no dependencies.
  * - `ui`: the declarative interface blocks; `checkManifest` and the manifest types.
+ * - Sonara Flow: `ActionError`, `field`, `produced`, `checkAutomation` and the automation types; modules declare and
+ *   handle workflow actions and fire triggers with `sonara-sdk/module` (`automationAction`, `automationTrigger`,
+ *   `fire`).
  * - `sonara-sdk/module`: everything a module service needs (Node): signatures, hooks, health, UI pages, slots,
  *   markers, actions, provider and recognition operations, component files, and an HTTP server.
  * - `sonara-sdk/component`: the bridge between a custom component and Sonara (browser, inside the component's frame).
@@ -28,6 +31,15 @@ export type {
   MarkerKind, Permission, Runtime, Slot, SlotName,
 } from "./manifest.js";
 export * as ui from "./ui.js";
+export {
+  ACTION_PATH, AUTOMATION_CONTEXT_FIELDS, AUTOMATION_FIELD_TYPES, AUTOMATION_LIMITS, AUTOMATION_MAX_PAYLOAD_BYTES,
+  AUTOMATION_MAX_RESPONSE_BYTES, AUTOMATION_PERMISSIONS, AUTOMATION_SCOPES, AUTOMATION_TIMEOUT_MS, AUTOMATION_VALUE_TYPES,
+  ActionError, EVENTS_PATH, actionAnswer, automationContext, checkAutomation, field, option, produced,
+} from "./automation.js";
+export type {
+  ActionRequest, ActionResult, Automation, AutomationAction, AutomationContext, AutomationField, AutomationFieldType,
+  AutomationProduced, AutomationScope, AutomationTrigger, AutomationValueType,
+} from "./automation.js";
 
 export const VERSION = "1.0.0";
 export const API_VERSION = "1";

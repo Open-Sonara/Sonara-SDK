@@ -87,6 +87,36 @@ Music video modules (provider capability `music_videos`) answer `get_music_video
 
 `Manifest.check()` checks `config_schema` like the server (keys, types, lengths, limits, unknown fields) and settings panels: with a `source`, the module's blocks for each person in Settings; without one, the module's settings form for administrators; never a component.
 
+## Workflow triggers and actions (Sonara Flow)
+
+A module can add its own steps to Sonara's workflows: **actions** workflows call, and **triggers** that start workflows. Declare them on the module, put `module.automation_manifest()` in the manifest's `automation` section, and ask for the permissions `automation:actions` and `automation:triggers`:
+
+```python
+from sonara_sdk import ActionError, ActionResult, Module
+from sonara_sdk.automation import field, produced
+
+module = Module("community.example.podcasts")
+module.automation_trigger("new_episode", label="New episode", produces=[produced("title", "text", "Title")])
+
+
+@module.automation_action("tag", label="Tag the episode", fields=[field("tag", "Tag", required=True)],
+                          produces=[produced("tagged", "boolean", "Tagged")], dry_run=True, idempotent=True)
+def tag(request):
+    if request.dry_run:  # a test run: change nothing, say what you would do
+        return ActionResult({"tagged": False}, would=f"Tag as {request.config['tag']}")
+    if out_of_quota():
+        raise ActionError("quota", "Out of quota for today.", retry=False)
+    return {"tagged": True}  # the step's output: nodes.<id>.tagged
+
+
+MANIFEST["automation"] = module.automation_manifest()
+module.fire("new_episode", {"title": "Episode 12"})  # after activation
+```
+
+Sonara calls an action with a signed `POST /sonara/v1/automation/actions/<id>`: the handler gets `request.config` (expressions rendered, secrets decrypted) and `request.context` (`execution_id`, `workflow_id`, `node_id`, `step_id`, `attempt`, `test`, `dry_run`, `scope`, `user_id`). Return the outputs (a dict) or an `ActionResult`, or raise `ActionError(code, message, retry=…)`; answers stay under 256 KB and within the action's `timeout_ms` (default 10 s). **Declare `dry_run=True` only if the handler changes nothing when `request.dry_run` is set**: Sonara skips other actions in test runs, and the SDK never runs them in one. A condition is an action whose output holds a boolean, followed by an If node.
+
+`module.fire()` (or `SonaraClient.fire_trigger()`) starts workflows with `trigger.module.<module id>.<trigger id>`. With `user_id=` the event is about one person: only their workflows receive it, and only when they share their activity with modules. When an action call causes the event, pass `execution_id=request.execution_id`, so Sonara's loop protection knows which run it came from. `Manifest.check()` checks the `automation` section like the server; `SonaraHarness.automation()` calls an action as Sonara does and `MockSonara` records fired triggers in `fired`. See [Automation](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#automation-sonara-flow).
+
 ## Slots and seek bar markers
 
 A slot item puts content in one of the web app's places: Home, an album, artist or playlist page, track details, Now Playing, the player bar. Sonara asks for it with the place's context as a query parameter, which arrives in `request.query`:

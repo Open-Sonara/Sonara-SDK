@@ -5,7 +5,10 @@
 * :func:`events` — server-sent events (``/api/v1/events``) as an iterator, resuming with ``since``.
 * :func:`socket_events` and :class:`SonaraSocket` — the real-time WebSocket (``/api/v1/ws``), standard library only.
 * :class:`Module` — everything a module service needs: request signature checks (activation included), hooks,
-  health, UI pages, actions, provider and recognition operations, and a dependency-free HTTP server.
+  health, UI pages, actions, provider and recognition operations, workflow actions and triggers, and a
+  dependency-free HTTP server.
+* :mod:`sonara_sdk.automation` — Sonara Flow: workflow actions a module handles and triggers it fires
+  (:meth:`Module.automation_action`, :meth:`Module.automation_trigger`, :meth:`Module.fire`).
 * :mod:`sonara_sdk.ui` — the declarative interface blocks.
 * :mod:`sonara_sdk.manifest` — building and checking manifests.
 * :mod:`sonara_sdk.testing` — a mock Sonara server (REST, server-sent events, WebSocket) and helpers to call a module
@@ -15,12 +18,14 @@
   (``python -m sonara_sdk.registry --help``; signing needs ``pip install sonara-sdk[registry]``).
 """
 
+from sonara_sdk.automation import ActionError, ActionRequest, ActionResult, AutomationContext
 from sonara_sdk.client import SonaraAPIError, SonaraClient, events
 from sonara_sdk.manifest import Manifest
 from sonara_sdk.module import HookEvent, Module, NotFound, sign, verify
 from sonara_sdk.socket import ConnectionClosed, SonaraSocket, WebSocketError, socket_events
 
-__all__ = ["ConnectionClosed", "HookEvent", "Manifest", "Module", "NotFound", "SonaraAPIError", "SonaraClient",
-           "SonaraSocket", "WebSocketError", "events", "sign", "socket_events", "verify"]  # fmt: skip
+__all__ = ["ActionError", "ActionRequest", "ActionResult", "AutomationContext", "ConnectionClosed", "HookEvent",
+           "Manifest", "Module", "NotFound", "SonaraAPIError", "SonaraClient", "SonaraSocket", "WebSocketError",
+           "events", "sign", "socket_events", "verify"]  # fmt: skip
 __version__ = "1.0.0"
 API_VERSION = "1"

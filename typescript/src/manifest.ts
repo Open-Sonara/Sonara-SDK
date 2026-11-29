@@ -1,3 +1,5 @@
+import { checkAutomation, type Automation } from "./automation.js";
+
 /**
  * Module manifest types and an offline check. The server validates strictly; `POST /api/v1/modules/validate`
  * gives the full report. `assetsFromFolder` (in `sonara-sdk/module`, Node) builds the `assets` section.
@@ -7,11 +9,11 @@ export const PERMISSIONS = [
   "library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
   "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
   "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload", "analysis:write",
-  "notifications:read",
+  "notifications:read", "automation:triggers", "automation:actions",
 ] as const;
 
 /** Scopes only a module's service key gets (personal API keys can't use the endpoints behind them). */
-export const MODULE_ONLY_SCOPES = ["analysis:write"] as const;
+export const MODULE_ONLY_SCOPES = ["analysis:write", "automation:events"] as const;
 
 export const EVENTS = [
   "track.discovered", "track.imported", "track.identification_requested", "track.metadata_updated",
@@ -203,6 +205,8 @@ export interface Manifest {
   };
   frontend?: Frontend;
   assets?: Assets;
+  /** Sonara Flow: workflow triggers the module fires and actions workflows call (`module.automationManifest()`). */
+  automation?: Automation;
 }
 
 const ID = /^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/;
@@ -212,7 +216,7 @@ const SEMVER = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 export const CONTENT_GROUPS = ["sidebar", "dashboard_cards", "discovery_sections", "right_panels", "slots"] as const;
 export const SOURCE_ONLY_GROUPS = ["rewind_cards"] as const;
 export const SERVICE_GROUPS = ["context_actions", "page_actions", "import_providers", "seek_bar_markers", "settings_panels"] as const;
-export const STATIC_FORBIDDEN = ["entrypoint", "events", "provider", "config_schema", ...SERVICE_GROUPS.map((g) => `frontend.${g}`)] as const;
+export const STATIC_FORBIDDEN = ["entrypoint", "events", "provider", "config_schema", ...SERVICE_GROUPS.map((g) => `frontend.${g}`), "automation"] as const;
 export const STATIC_PERMISSIONS = ["ui:custom_code"] as const;
 /** Minimum, maximum and default height of embed components, in pixels. */
 export const COMPONENT_HEIGHT = { minimum: 40, maximum: 1200, default: 160 } as const;
@@ -273,7 +277,8 @@ export function checkManifest(manifest: Manifest): string[] {
     if (!has(FRONTEND_KEYS, key)) problems.push(`frontend: unknown ${key}`);
   if (manifest.events?.length && !permissions.includes("events:subscribe"))
     problems.push("events need the events:subscribe permission");
-  return [...problems, ...configProblems(manifest.config_schema), ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets)];
+  return [...problems, ...configProblems(manifest.config_schema), ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets),
+    ...checkAutomation(manifest.automation, permissions)];
 }
 
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -325,6 +330,7 @@ function staticProblems(manifest: Manifest): string[] {
   const used = ([
     ["entrypoint", manifest.entrypoint], ["events", manifest.events], ["provider", manifest.provider],
     ["config_schema", manifest.config_schema], ...SERVICE_GROUPS.map((group) => [`frontend.${group}`, frontend[group]]),
+    ["automation", manifest.automation],
   ] as [string, unknown][]).filter(([, value]) => filled(value)).map(([name]) => name);
   for (const group of [...CONTENT_GROUPS, ...SOURCE_ONLY_GROUPS])
     for (const item of items(frontend, group)) if (item["source"]) used.push(`${String(item["id"])} (source)`);

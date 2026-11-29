@@ -256,6 +256,19 @@ export class SonaraClient {
     return this.put(`tracks/${encodeURIComponent(trackId)}/analysis/module`, values);
   }
 
+  /**
+   * Fire one of the calling module's workflow triggers (Sonara Flow; modules granted `automation:triggers`):
+   * `{ accepted, event_id, listening, trigger }`. `userId` makes it an event about that person (only their workflows
+   * receive it, and only when they share their activity with modules); `executionId` names the run whose action call
+   * caused it (loop protection). At most 120 a minute per module.
+   */
+  fireTrigger(trigger: string, payload: Record<string, unknown> = {}, options: { userId?: string; executionId?: string | null } = {}): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = { trigger, payload };
+    if (options.userId) body["user_id"] = options.userId;
+    if (options.executionId) body["execution_id"] = options.executionId;
+    return this.post("modules/self/automation/events", body);
+  }
+
   async removeAnalysis(trackId: string): Promise<void> {
     await this.delete(`tracks/${encodeURIComponent(trackId)}/analysis/module`);
   }
