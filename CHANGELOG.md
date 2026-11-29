@@ -2,7 +2,6 @@
 
 All notable changes to the Sonara SDKs. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the SDKs use [Semantic Versioning](https://semver.org/). A major SDK version is tied to a Sonara API and module protocol version.
 
-
 ## [Unreleased]
 
 ### Added
