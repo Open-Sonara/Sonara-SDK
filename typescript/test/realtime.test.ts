@@ -134,7 +134,9 @@ test("config_schema and settings panels are checked like the server", () => {
   assert.deepEqual(checkManifest(many), ["config_schema: at most 40 settings"]);
   for (const permission of ["library:scan", "inbox:upload", "analysis:write", "notifications:read"] as const)
     assert.deepEqual(checkManifest({ ...base, permissions: [permission] }), []);
-  assert.deepEqual(checkManifest({ ...base, capabilities: ["storage_integration"] }), ["capabilities: storage_integration isn't available to modules"]);
+  assert.deepEqual(checkManifest({ ...base, capabilities: ["authentication_integration"] }), ["capabilities: authentication_integration isn't available to modules"]);
+  // storage adapters are supported since Sonara Storage (Phase 31), with a storage section
+  assert.deepEqual(checkManifest({ ...base, capabilities: ["storage_integration"] }), ["capabilities: storage_integration needs the storage section (storage.providers)"]);
 });
 
 test("mock server-sent events", async () => {

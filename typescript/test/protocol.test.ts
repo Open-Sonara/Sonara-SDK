@@ -96,3 +96,25 @@ test("module data, settings panels and real-time sections match the protocol des
   assert.deepEqual([protocol.realtime.websocket, protocol.realtime.sse], ["/api/v1/ws", "/api/v1/events"]);
   assert.deepEqual([...CHANNELS], Object.keys(protocol.realtime.channels));
 });
+
+test("the storage section matches the protocol description", async () => {
+  const storage = await import("../src/storage.js");
+  const section = protocol.storage;
+  assert.deepEqual([section.needs, section.capability], [storage.STORAGE_PERMISSION, storage.STORAGE_CAPABILITY]);
+  assert.ok(protocol.permissions[storage.STORAGE_PERMISSION] && protocol.capabilities[storage.STORAGE_CAPABILITY].supported);
+  assert.equal(storage.STORAGE_KEY.source, section.key_pattern);
+  assert.deepEqual([...storage.STORAGE_PROVIDER_KEYS], section.provider_keys);
+  assert.deepEqual([...storage.STORAGE_CAPABILITIES], section.capabilities);
+  assert.deepEqual([...storage.STORAGE_REQUIRED_CAPABILITIES], section.required_capabilities);
+  const limits = storage.STORAGE_LIMITS;
+  assert.deepEqual([limits.providers, limits.name, limits.description, limits.maxObjectMb, limits.keyBytes, limits.list],
+    [section.max_providers, section.name_max, section.description_max, section.max_object_mb.maximum, section.max_key_bytes, section.calls.list.max_limit]);
+  const paths = Object.fromEntries(Object.entries(section.calls as Record<string, { path: string }>).map(([name, call]) => [name, call.path]));
+  const path = (operation: string) => storage.STORAGE_PATH.replace("{operation}", operation);
+  assert.deepEqual(paths, { ...Object.fromEntries(storage.STORAGE_JSON_OPERATIONS.map((op) => [op, path(op)])), read: path("read"), write: path("objects") });
+  assert.deepEqual([section.calls.write.method, section.calls.write.header], ["PUT", storage.STORAGE_REQUEST_HEADER]);
+  assert.deepEqual([...storage.STORAGE_REQUEST_FIELDS], section.calls.write.header_fields);
+  assert.deepEqual([...storage.STORAGE_OBJECT_FIELDS], section.object_fields);
+  assert.deepEqual(storage.STORAGE_ERRORS, section.errors);
+  assert.equal(storage.STORAGE_MAX_JSON_RESPONSE, section.max_json_response_bytes);
+});

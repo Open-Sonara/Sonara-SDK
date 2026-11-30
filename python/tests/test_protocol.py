@@ -100,3 +100,30 @@ def test_module_data_and_realtime_sections() -> None:
     from sonara_sdk.testing import CHANNELS
 
     assert list(realtime["channels"]) == list(CHANNELS)
+
+
+def test_storage_section() -> None:
+    from sonara_sdk import storage
+
+    section = PROTOCOL["storage"]
+    assert (section["needs"], section["capability"]) == (storage.PERMISSION, storage.CAPABILITY)
+    assert storage.PERMISSION in PROTOCOL["permissions"] and PROTOCOL["capabilities"][storage.CAPABILITY]["supported"]
+    assert storage.KEY.pattern == section["key_pattern"] and section["max_providers"] == storage.MAX_PROVIDERS
+    assert list(section["provider_keys"]) == list(storage.PROVIDER_KEYS)
+    assert list(section["capabilities"]) == list(storage.CAPABILITIES)
+    assert list(section["required_capabilities"]) == list(storage.REQUIRED_CAPABILITIES)
+    assert (section["name_max"], section["description_max"]) == (storage.NAME_MAX, storage.DESCRIPTION_MAX)
+    assert section["max_object_mb"]["maximum"] == storage.MAX_OBJECT_MB
+    assert section["max_key_bytes"] == storage.MAX_KEY_BYTES
+    calls = section["calls"]
+    assert {name: call["path"] for name, call in calls.items()} == {
+        **{op: storage.PATH.format(key="{key}", operation=op) for op in storage.JSON_OPERATIONS},
+        "read": storage.PATH.format(key="{key}", operation="read"),
+        "write": storage.PATH.format(key="{key}", operation="objects"),
+    }
+    assert calls["list"]["max_limit"] == storage.MAX_LIST
+    assert (calls["write"]["method"], calls["write"]["header"]) == ("PUT", storage.REQUEST_HEADER)
+    assert list(calls["write"]["header_fields"]) == list(storage.REQUEST_FIELDS)
+    assert list(section["object_fields"]) == list(storage.OBJECT_FIELDS)
+    assert section["errors"] == storage.ERRORS
+    assert section["max_json_response_bytes"] == storage.MAX_JSON_RESPONSE

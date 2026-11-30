@@ -8,8 +8,10 @@
  * - Sonara Flow: `ActionError`, `field`, `produced`, `checkAutomation` and the automation types; modules declare and
  *   handle workflow actions and fire triggers with `sonara-sdk/module` (`automationAction`, `automationTrigger`,
  *   `fire`).
+ * - Storage adapters: the errors (`ObjectNotFound`, `AccessDenied`, `ProviderUnavailable`…), types, `checkStorage`
+ *   and `storageRequestHeader`; modules register adapters with `sonara-sdk/module` (`storageProvider`).
  * - `sonara-sdk/module`: everything a module service needs (Node): signatures, hooks, health, UI pages, slots,
- *   markers, actions, provider and recognition operations, component files, and an HTTP server.
+ *   markers, actions, provider and recognition operations, storage adapters, component files, and an HTTP server.
  * - `sonara-sdk/component`: the bridge between a custom component and Sonara (browser, inside the component's frame).
  * - `sonara-sdk/testing`: a mock Sonara server (REST, server-sent events, WebSocket) and a harness that calls a module
  *   as Sonara would (Node).
@@ -41,5 +43,17 @@ export type {
   AutomationProduced, AutomationScope, AutomationTrigger, AutomationValueType,
 } from "./automation.js";
 
-export const VERSION = "1.0.0";
+export {
+  AccessDenied, ChecksumMismatch, InvalidKey, InvalidRequest, NotSupported, ObjectArchived, ObjectNotFound, PreconditionFailed,
+  ProviderUnavailable, QuotaExceeded, SizeMismatch, STORAGE_CAPABILITIES, STORAGE_CAPABILITY, STORAGE_ERRORS, STORAGE_JSON_OPERATIONS,
+  STORAGE_KEY, STORAGE_LIMITS, STORAGE_MAX_JSON_RESPONSE, STORAGE_OBJECT_FIELDS, STORAGE_OPERATIONS, STORAGE_PATH, STORAGE_PERMISSION,
+  STORAGE_PROVIDER_KEYS, STORAGE_REQUEST_FIELDS, STORAGE_REQUEST_HEADER, STORAGE_REQUIRED_CAPABILITIES, StorageError, TooLarge,
+  checkStorage, decodeStorageRequest, isoTime, objectJson, parseSha256, storageRequestHeader, validateKey,
+} from "./storage.js";
+export type {
+  ListPage, Storage, StorageBytes, StorageCapability, StorageErrorCode, StorageObject, StorageProvider, StorageProviderSpec,
+  StorageTestResult, StorageUsage,
+} from "./storage.js";
+
+export const VERSION = "1.1.0";
 export const API_VERSION = "1";

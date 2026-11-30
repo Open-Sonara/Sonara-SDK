@@ -28,10 +28,15 @@
  *
  * Sonara Flow (workflows): `automationAction()` handles the actions workflows call (signed, like every request),
  * `automationTrigger()` declares triggers and `fire()` fires them; see `automation.ts`.
+ *
+ * Storage adapters: `storageProvider()` registers an object store Sonara can keep media in (list, head, ranged
+ * reads, verified uploads, copy, delete, usage); see `storage.ts`. Its calls stream, so plug `handleStorage()` into
+ * other frameworks (`handleRaw()` works too, with whole bodies in memory).
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { createServer, type Server } from "node:http";
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 import { readAsset } from "./assets.js";
 import {
@@ -39,8 +44,18 @@ import {
   type AutomationTrigger,
 } from "./automation.js";
 import { SonaraClient } from "./client.js";
+import { STORAGE_KEY, type Storage, type StorageCapability, type StorageProvider, type StorageProviderSpec } from "./storage.js";
+import {
+  StreamFailed, collect, handleStorage, isStoragePath, type RegisteredProvider, type RequestBody, type StorageResponse,
+} from "./storage-server.js";
 
 export { assetsFromFolder, readAsset } from "./assets.js";
+export {
+  AccessDenied, ChecksumMismatch, InvalidKey, InvalidRequest, NotSupported, ObjectArchived, ObjectNotFound, PreconditionFailed,
+  ProviderUnavailable, QuotaExceeded, SizeMismatch, StorageError, TooLarge, storageRequestHeader, validateKey,
+} from "./storage.js";
+export type { ListPage, StorageObject, StorageProvider, StorageProviderSpec, StorageTestResult, StorageUsage } from "./storage.js";
+export { StreamFailed, type RequestBody, type StorageResponse } from "./storage-server.js";
 
 export const PREFIX = "/sonara/v1";
 export const MAX_SKEW_S = 300;
@@ -188,6 +203,7 @@ export class Module {
   private readonly operations = new Map<string, Handler>();
   private readonly automationActions = new Map<string, { spec: AutomationAction; handler: ActionHandler }>();
   private readonly automationTriggers = new Map<string, AutomationTrigger>();
+  private readonly storage = new Map<string, RegisteredProvider>();
   private identify: Handler | null = null;
   private healthCheck: (() => Awaitable<Record<string, unknown>>) | null = null;
   private readonly activated: ((body: Record<string, unknown>) => Awaitable<unknown>)[] = [];
@@ -266,6 +282,43 @@ export class Module {
     return this.client().fireTrigger(trigger, payload, options);
   }
 
+  /**
+   * Register a storage adapter (`storage.providers` in the manifest; flavor `<module id>:<key>` in Sonara). The
+   * provider implements `list`, `head` and `read`, and optionally `test`, `write`, `copy`, `delete` and `usage`
+   * (see `storage.ts`). `config_schema` is the location's settings form (`secret: true` marks credentials); Sonara
+   * sends the values with every call. `capabilities` default to what the provider implements, but never
+   * `server_side_copy`: declare it only when `copy` runs inside the storage service. `max_object_mb` refuses larger
+   * uploads (0: no limit).
+   */
+  storageProvider(key: string, spec: Omit<StorageProviderSpec, "key" | "capabilities"> & { capabilities?: StorageCapability[] }, provider: StorageProvider): this {
+    if (!STORAGE_KEY.test(key)) throw new Error(`storage provider key '${key}': 2-32 lower-case letters, digits and _`);
+    const missing = (["list", "head", "read"] as const).filter((m) => typeof provider[m] !== "function");
+    if (missing.length) throw new TypeError(`storage provider '${key}' needs ${missing.join(", ")}`);
+    const implemented: StorageCapability[] = ["list", "head", "read", "range_read"];
+    for (const name of ["write", "delete", "usage"] as const) if (typeof provider[name] === "function") implemented.push(name);
+    const full: StorageProviderSpec = {
+      key, name: spec.name, description: spec.description ?? "", config_schema: { ...(spec.config_schema ?? {}) },
+      capabilities: [...(spec.capabilities ?? implemented)], max_object_mb: spec.max_object_mb ?? 0,
+    };
+    this.storage.set(key, { spec: full, provider });
+    return this;
+  }
+
+  /** The manifest's `storage` section (needs the `storage:adapter` permission and the `storage_integration` capability). */
+  storageManifest(): Storage {
+    return { providers: [...this.storage.values()].map((r) => ({ ...r.spec })) };
+  }
+
+  /**
+   * Serve a storage call with streamed bodies: `body` is bytes, a string, or an (async) iterable of chunks such as
+   * Node's `IncomingMessage`; the answer's `body` is an async iterable (call `close()` when done). If iterating it
+   * throws `StreamFailed`, close the connection: the client sees a short answer.
+   */
+  handleStorage(method: string, path: string, headers: Record<string, string | string[] | undefined>, body: RequestBody): Promise<StorageResponse> {
+    const verifier = (m: string, p: string, signed: Uint8Array) => this.secret !== null && verify(this.secret, headers, m, p, signed);
+    return handleStorage(this.storage, verifier, method, path, headers, body);
+  }
+
   recognize(fn: Handler): this {
     this.identify = fn;
     return this;
@@ -301,6 +354,12 @@ export class Module {
     const [target, search] = splitPath(path);
     if (target === "/manifest.json" && method === "GET" && this.manifest) return { status: 200, body: this.manifest };
     if (!target.startsWith(PREFIX)) return { status: 404, body: { error: "not found" } };
+    if (isStoragePath(target)) {
+      const answer = await this.handleStorage(method, path, headers, body);
+      const raw = await collect(answer);
+      if (answer.headers["Content-Type"] !== "application/json") return { status: 400, body: { error: "a binary answer: use handleRaw() or handleStorage()" } };
+      return { status: answer.status, body: JSON.parse(Buffer.from(raw).toString("utf8")) };
+    }
     const route = target.slice(PREFIX.length);
     const firstActivation = route === "/activate" && this.secret === null;
     if (firstActivation && !this.insecureActivation) {
@@ -348,6 +407,15 @@ export class Module {
   async handleRaw(method: string, path: string, headers: Record<string, string | string[] | undefined>, body: Uint8Array | string): Promise<RawResponse> {
     const [target] = splitPath(path);
     const prefix = `${PREFIX}/assets/`;
+    if (isStoragePath(target)) {
+      const answer = await this.handleStorage(method, path, headers, body);
+      try {
+        return { status: answer.status, headers: answer.headers, body: await collect(answer) };
+      } catch (error) {
+        if (error instanceof StreamFailed) return json(503, { error: "unavailable", message: "The storage service stopped answering." });
+        throw error;
+      }
+    }
     if (this.assetsDir !== null && method.toUpperCase() === "GET" && target.startsWith(prefix)) {
       if (this.secret === null || !verify(this.secret, headers, method, path, body)) return json(401, { error: "bad signature" });
       const file = await readAsset(this.assetsDir, target.slice(prefix.length));
@@ -433,7 +501,12 @@ export class Module {
   /** Run a small HTTP server (Node's `http` module). */
   serve(port = 8080, host = "0.0.0.0"): Server {
     if (this.secret === null && !this.insecureActivation) this.explain();
-    const server = createServer((req, res) => {
+    // a large header limit: an upload's X-Sonara-Storage-Request carries the location's settings
+    const server = createServer({ maxHeaderSize: 64 * 1024 }, (req, res) => {
+      if (isStoragePath(req.url ?? "/")) {
+        void this.streamStorage(req, res);
+        return;
+      }
       const chunks: Buffer[] = [];
       let size = 0;
       req.on("data", (chunk: Buffer) => {
@@ -449,5 +522,24 @@ export class Module {
     });
     server.listen(port, host);
     return server;
+  }
+
+  /** Storage calls: the body is read as the provider consumes it, the answer sent as it's read. */
+  private async streamStorage(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let answer: StorageResponse | undefined;
+    try {
+      answer = await this.handleStorage(req.method ?? "POST", req.url ?? "/", req.headers, req);
+      res.writeHead(answer.status, answer.headers);
+      for await (const chunk of answer.body) if (!res.write(chunk)) await once(res, "drain");
+      res.end();
+    } catch (error) {
+      console.error(JSON.stringify({ level: "warning", message: "storage answer cut short", path: (req.url ?? "").split("?", 1)[0], reason: String(error instanceof Error ? error.message : error).slice(0, 200) }));
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json", Connection: "close" });
+        res.end(JSON.stringify({ error: "error", message: "The storage call failed." }));
+      } else res.destroy();
+    } finally {
+      await answer?.close?.();
+    }
   }
 }

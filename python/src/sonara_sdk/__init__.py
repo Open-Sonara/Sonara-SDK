@@ -9,6 +9,8 @@
   dependency-free HTTP server.
 * :mod:`sonara_sdk.automation` — Sonara Flow: workflow actions a module handles and triggers it fires
   (:meth:`Module.automation_action`, :meth:`Module.automation_trigger`, :meth:`Module.fire`).
+* :mod:`sonara_sdk.storage` — storage adapters: Sonara keeps media on a module's storage service
+  (:meth:`Module.storage_provider`; signed calls, ranged reads, verified uploads).
 * :mod:`sonara_sdk.ui` — the declarative interface blocks.
 * :mod:`sonara_sdk.manifest` — building and checking manifests.
 * :mod:`sonara_sdk.testing` — a mock Sonara server (REST, server-sent events, WebSocket) and helpers to call a module
@@ -23,9 +25,19 @@ from sonara_sdk.client import SonaraAPIError, SonaraClient, events
 from sonara_sdk.manifest import Manifest
 from sonara_sdk.module import HookEvent, Module, NotFound, sign, verify
 from sonara_sdk.socket import ConnectionClosed, SonaraSocket, WebSocketError, socket_events
+from sonara_sdk.storage import (
+    AccessDenied,
+    ListPage,
+    ObjectNotFound,
+    ProviderUnavailable,
+    StorageError,
+    StorageObject,
+    UploadStream,
+)
 
-__all__ = ["ActionError", "ActionRequest", "ActionResult", "AutomationContext", "ConnectionClosed", "HookEvent",
-           "Manifest", "Module", "NotFound", "SonaraAPIError", "SonaraClient", "SonaraSocket", "WebSocketError",
-           "events", "sign", "socket_events", "verify"]  # fmt: skip
-__version__ = "1.0.0"
+__all__ = ["AccessDenied", "ActionError", "ActionRequest", "ActionResult", "AutomationContext", "ConnectionClosed",
+           "HookEvent", "ListPage", "Manifest", "Module", "NotFound", "ObjectNotFound", "ProviderUnavailable",
+           "SonaraAPIError", "SonaraClient", "SonaraSocket", "StorageError", "StorageObject", "UploadStream",
+           "WebSocketError", "events", "sign", "socket_events", "verify"]  # fmt: skip
+__version__ = "1.1.0"
 API_VERSION = "1"

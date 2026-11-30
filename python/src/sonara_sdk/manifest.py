@@ -1,8 +1,8 @@
 """Building and checking module manifests before registering them with Sonara.
 
 The server validates manifests strictly (``POST /api/v1/modules/validate`` gives the full report); :meth:`check`
-catches the common mistakes offline. :func:`assets_from_folder` builds the ``assets`` section for custom
-components from a local folder.
+catches the common mistakes offline, the ``automation`` and ``storage`` sections included. :func:`assets_from_folder`
+builds the ``assets`` section for custom components from a local folder.
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
                "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload",
-               "analysis:write", "notifications:read", "automation:triggers", "automation:actions"}  # fmt: skip
+               "analysis:write", "notifications:read", "automation:triggers", "automation:actions",
+               "storage:adapter"}  # fmt: skip
 # Scopes only a module's service key gets (personal API keys can't use the endpoints behind them).
 MODULE_ONLY_SCOPES = ("analysis:write", "automation:events")
 CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
@@ -27,7 +28,7 @@ CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "
                 "storage_integration", "notification_integration", "automation_integration", "ui_extension",
                 "audio_analysis", "recommendation_engine", "export_provider", "theme",
                 "authentication_integration"}  # fmt: skip
-UNSUPPORTED_CAPABILITIES = {"authentication_integration", "storage_integration"}
+UNSUPPORTED_CAPABILITIES = {"authentication_integration"}
 FRONTEND_KEYS = ("sidebar", "settings_panels", "dashboard_cards", "context_actions", "page_actions",
                  "import_providers", "discovery_sections", "metadata_fields", "rewind_cards", "right_panels",
                  "themes", "slots", "seek_bar_markers", "components")  # fmt: skip
@@ -44,7 +45,11 @@ EVENTS = {"track.discovered", "track.imported", "track.identification_requested"
           "playback.queue_finished", "playback.device_changed", "listening.milestone", "track.liked",
           "track.disliked", "playlist.track_added", "artist.followed", "user.preference_changed",
           "maintenance.completed", "storage.threshold_reached", "backup.completed", "integration.unavailable",
-          "module.installed", "module.updated", "job.failed"}  # fmt: skip
+          "module.installed", "module.updated", "job.failed",
+          # Sonara Storage (Phase 31)
+          "storage.quota_exceeded", "storage.provider_unavailable", "storage.provider_recovered",
+          "storage.cache_threshold_reached", "storage.replication_completed", "storage.migration_completed",
+          "storage.integrity_failed"}  # fmt: skip
 # static: no service at all, only interface items, custom components and their files.
 RUNTIMES = ("container", "remote", "static")
 # The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.
@@ -140,6 +145,8 @@ class Manifest:
     assets: dict[str, Any] | None = None  # {base_url?, files: [{path, sha256}]}; see assets_from_folder()
     # Sonara Flow: {triggers: [...], actions: [...]}; Module.automation_manifest() builds it (sonara_sdk.automation)
     automation: dict[str, Any] | None = None
+    # Storage adapters: {providers: [...]}; Module.storage_manifest() builds it (sonara_sdk.storage)
+    storage: dict[str, Any] | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> Manifest:
@@ -176,10 +183,11 @@ class Manifest:
         problems += [f"frontend: unknown {k}" for k in self.frontend if k not in FRONTEND_KEYS]
         if self.events and "events:subscribe" not in self.permissions:
             problems.append("events need the events:subscribe permission")
-        from sonara_sdk import automation
+        from sonara_sdk import automation, storage
 
         return (problems + self._config_problems() + self._ui_problems() + self._assets_problems()
-                + automation.check(self.automation, self.permissions))  # fmt: skip
+                + automation.check(self.automation, self.permissions)
+                + storage.check(self.storage, self.permissions, self.capabilities, self.runtime))  # fmt: skip
 
     def _config_problems(self) -> list[str]:
         """``config_schema`` checked like the server checks it (keys, field types, lengths, limits, unknown keys)."""

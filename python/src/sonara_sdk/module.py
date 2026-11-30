@@ -18,6 +18,10 @@ Sonara Flow (workflows): :meth:`Module.automation_action` handles the actions wo
 request), :meth:`Module.automation_trigger` declares triggers and :meth:`Module.fire` fires them; see
 :mod:`sonara_sdk.automation`.
 
+Storage adapters: :meth:`Module.storage_provider` registers an object store Sonara can keep media in (list, head,
+ranged reads, verified uploads, copy, delete, usage); see :mod:`sonara_sdk.storage`. Its calls stream, so plug
+:meth:`Module.handle_stream` into other frameworks (``handle_raw`` works too, with whole bodies in memory).
+
 With ``manifest=`` set, ``GET /manifest.json`` serves it (unsigned, like any public document), so administrators
 can register the module by its address: ``http://hello:8080/manifest.json``. With ``assets_dir=`` set, the module
 serves its custom components' files at ``GET /sonara/v1/assets/<path>`` (for manifests without ``assets.base_url``).
@@ -45,7 +49,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -53,6 +57,7 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from sonara_sdk import automation as flow
+from sonara_sdk import storage as store
 from sonara_sdk.manifest import ASSET_PATH, asset_type
 
 logger = logging.getLogger("sonara_sdk.module")
@@ -153,6 +158,7 @@ class Module:
     _provider: dict[str, Handler] = field(default_factory=dict)
     _automation_actions: dict[str, tuple[dict[str, Any], flow.ActionHandler]] = field(default_factory=dict)
     _automation_triggers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _storage: dict[str, store.Registered] = field(default_factory=dict)
     _identify: Handler | None = None
     _health: Callable[[], dict[str, Any]] | None = None
     _on_activate: list[Callable[[dict[str, Any]], Any]] = field(default_factory=list)
@@ -242,6 +248,39 @@ class Module:
         ``execution_id`` (``request.execution_id``) when an action call caused the event."""
         return dict(self.client().fire_trigger(trigger, payload, user_id=user_id, execution_id=execution_id))
 
+    def storage_provider(self, key: str, provider: Any = None, *, name: str, description: str = "",
+                         config_schema: dict[str, Any] | None = None, capabilities: Iterable[str] | None = None,
+                         max_object_mb: int = 0) -> Any:  # fmt: skip
+        """Register a storage adapter (``storage.providers`` in the manifest; flavor ``<module id>:<key>`` in
+        Sonara). ``provider`` implements ``list``, ``head`` and ``read``, and optionally ``test``, ``write``, ``copy``,
+        ``delete`` and ``usage`` (see :mod:`sonara_sdk.storage`). Without ``provider`` this returns a decorator for
+        an object or a class (instantiated without arguments).
+
+        ``config_schema`` is the location's settings form (``"secret": True`` marks credentials); Sonara sends the
+        values with every call. ``capabilities`` default to what the object implements, but never
+        ``server_side_copy``: declare it only when ``copy`` runs inside the storage service. ``max_object_mb``
+        refuses larger uploads (0: no limit)."""
+
+        def register(target: Any) -> Any:
+            instance = target() if isinstance(target, type) else target
+            if not store.KEY.fullmatch(key):
+                raise ValueError(f"storage provider key {key!r}: 2-32 lower-case letters, digits and _")
+            missing = [m for m in ("list", "head", "read") if not callable(getattr(instance, m, None))]
+            if missing:
+                raise TypeError(f"storage provider {key!r} needs {', '.join(missing)}")
+            declared = list(capabilities) if capabilities is not None else _capabilities(instance)
+            spec = store.provider_spec(key, name=name, description=description, config_schema=config_schema,
+                                       capabilities=declared, max_object_mb=max_object_mb)  # fmt: skip
+            self._storage[key] = store.Registered(spec, instance)
+            return target
+
+        return register if provider is None else register(provider)
+
+    def storage_manifest(self) -> dict[str, Any]:
+        """The manifest's ``storage`` section for the registered adapters (needs the ``storage:adapter`` permission
+        and the ``storage_integration`` capability)."""
+        return {"providers": [dict(r.spec) for r in self._storage.values()]}
+
     def recognize(self, fn: Handler) -> Handler:
         self._identify = fn
         return fn
@@ -279,6 +318,12 @@ class Module:
             return 200, self.manifest
         if not target.startswith(PREFIX):
             return 404, {"error": "not found"}
+        if target.startswith(STORAGE_PREFIX):
+            answer = store.handle(self, method, path, headers, body)
+            raw = answer.read()
+            if answer.headers.get("Content-Type") != "application/json":
+                return 400, {"error": "a binary answer: use handle_raw() or handle_stream()"}
+            return answer.status, json.loads(raw)
         route = target[len(PREFIX) :]
         first_activation = route == "/activate" and self.secret is None
         if first_activation and not self.insecure_activation:
@@ -320,12 +365,29 @@ class Module:
         """
         target = path.partition("?")[0]
         prefix = PREFIX + "/assets/"
+        if target.startswith(STORAGE_PREFIX):
+            answer = store.handle(self, method, path, headers, body)
+            try:
+                return answer.status, answer.headers, answer.read()
+            except store.StreamFailed:
+                return _json(503, {"error": "unavailable", "message": "The storage service stopped answering."})
         if self.assets_dir is not None and method.upper() == "GET" and target.startswith(prefix):
             if self.secret is None or not verify(self.secret, headers, method, path, body):
                 return _json(401, {"error": "bad signature"})
             found = self._asset(target[len(prefix) :])
             return (200, {"Content-Type": found[1]}, found[0]) if found else _json(404, {"error": "no such file"})
         return _json(*self.handle(method, path, headers, body))
+
+    def handle_stream(self, method: str, path: str, headers: dict[str, str], body: Any) -> store.Response:
+        """Like :meth:`handle_raw`, with streamed bodies: ``body`` is bytes, a file object or an iterable of chunks,
+        and the answer's ``body`` is an iterable of chunks (call ``close()`` when done). Storage calls need it for
+        large uploads and reads; everything else is answered as by :meth:`handle_raw`. If iterating the answer
+        raises :class:`~sonara_sdk.storage.StreamFailed`, close the connection (the client sees a short answer)."""
+        if path.partition("?")[0].startswith(STORAGE_PREFIX):
+            return store.handle(self, method, path, headers, body)
+        raw = body if isinstance(body, bytes) else b"".join(store._body_chunks(body))
+        status, answer_headers, data = self.handle_raw(method, path, headers, raw[:2_000_000])
+        return store.Response(status, answer_headers, [data])
 
     def _asset(self, path: str) -> tuple[bytes, str] | None:
         """A file of ``assets_dir`` and its content type; None for names Sonara never asks for, or files outside."""
@@ -411,6 +473,9 @@ class Module:
 
         class _Handler(BaseHTTPRequestHandler):
             def _do(self) -> None:
+                if self.path.partition("?")[0].startswith(STORAGE_PREFIX):
+                    self._stream()
+                    return
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(min(length, 2_000_000)) if length else b""
                 status, headers, raw = module.handle_raw(self.command, self.path, dict(self.headers), body)
@@ -421,12 +486,76 @@ class Module:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            do_GET = do_POST = _do
+            def _stream(self) -> None:
+                """Storage calls: the body is read as the provider consumes it, the answer sent as it's read."""
+                answer = module.handle_stream(self.command, self.path, dict(self.headers), _request_body(self))
+                try:
+                    self.send_response(answer.status)
+                    for name, value in answer.headers.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    for chunk in answer.body:
+                        self.wfile.write(chunk)
+                except (store.StreamFailed, OSError) as exc:
+                    logger.warning("storage answer cut short", extra={"path": self.path.partition("?")[0],
+                                                                       "reason": str(exc)[:200]})  # fmt: skip
+                finally:
+                    self.close_connection = True
+                    if answer.close is not None:
+                        answer.close()
+
+            do_GET = do_POST = do_PUT = _do
 
             def log_message(self, format: str, *args: Any) -> None:
                 logger.info("%s %s", self.command, self.path)
 
         return ThreadingHTTPServer((host, port), _Handler)
+
+
+STORAGE_PREFIX = PREFIX + "/storage/"
+
+
+def _capabilities(provider: Any) -> list[str]:
+    """What a storage provider object implements (never server_side_copy, which must be declared)."""
+    names = ["list", "head", "read", "range_read"]
+    names += [m for m in ("write", "delete", "usage") if callable(getattr(provider, m, None))]
+    return names
+
+
+def _request_body(handler: BaseHTTPRequestHandler) -> Iterator[bytes]:
+    """The request body as chunks: Content-Length or chunked transfer encoding."""
+    if "chunked" in (handler.headers.get("Transfer-Encoding") or "").lower():
+        yield from _dechunk(handler.rfile)
+        return
+    remaining = int(handler.headers.get("Content-Length") or 0)
+    while remaining > 0:
+        chunk = handler.rfile.read(min(remaining, store.CHUNK))
+        if not chunk:
+            raise ConnectionError("the request body ended early")
+        remaining -= len(chunk)
+        yield chunk
+
+
+def _dechunk(rfile: Any) -> Iterator[bytes]:
+    while True:
+        line = rfile.readline(1024)
+        if not line:
+            raise ConnectionError("the request body ended early")
+        try:
+            size = int(line.split(b";", 1)[0].strip(), 16)
+        except ValueError:
+            raise store.InvalidRequest("The request body's chunked encoding is broken.") from None
+        if size == 0:
+            while rfile.readline(1024) not in (b"\r\n", b"\n", b""):
+                pass
+            return
+        while size > 0:
+            chunk = rfile.read(min(size, store.CHUNK))
+            if not chunk:
+                raise ConnectionError("the request body ended early")
+            size -= len(chunk)
+            yield chunk
+        rfile.readline(1024)  # the CRLF after each chunk
 
 
 def _json(status: int, data: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:

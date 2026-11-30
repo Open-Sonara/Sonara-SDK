@@ -113,8 +113,12 @@ def test_settings_panels_take_an_optional_source() -> None:
         assert Manifest(id="community.example.hello", name="Hello", version="1.0.0", entrypoint="http://hello:8080",
                         permissions=[permission]).check() == []  # fmt: skip
     assert Manifest(id="community.example.hello", name="Hello", version="1.0.0", entrypoint="http://hello:8080",
+                    capabilities=["authentication_integration"]).check() == [
+        "capabilities: authentication_integration isn't available to modules"]  # fmt: skip
+    # storage adapters are supported since Sonara Storage (Phase 31), with a storage section
+    assert Manifest(id="community.example.hello", name="Hello", version="1.0.0", entrypoint="http://hello:8080",
                     capabilities=["storage_integration"]).check() == [
-        "capabilities: storage_integration isn't available to modules"]  # fmt: skip
+        "capabilities: storage_integration needs the storage section (storage.providers)"]  # fmt: skip
 
 
 def _collect(iterator: Any, out: queue.Queue[Any]) -> threading.Thread:

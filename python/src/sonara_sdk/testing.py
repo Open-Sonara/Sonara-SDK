@@ -8,6 +8,11 @@ page = harness.ui("/cards/status")
 facts = harness.ui("/slots/facts", query={"album_id": "a1"})   # slot and marker requests carry their context
 status, headers, data = harness.asset("index.html")           # a file of Module(assets_dir=…)
 answer = harness.automation("tag", {"tag": "news"}, dry_run=True)   # a workflow action, as Sonara Flow calls it
+disk = harness.storage("disk")                                 # a storage adapter, as Sonara calls it
+status, page = disk.list({"root": "/music"}, prefix="Albums/")
+status, headers, data = disk.read({"root": "/music"}, "Albums/a.flac", start=0, end=1023)
+status, written = disk.write({"root": "/music"}, "Albums/b.flac", b"...")   # signed PUT with size and SHA-256
+module.storage_provider("memory", MemoryStorage(), name="Memory")  # an in-memory adapter for tests
 
 with MockSonara() as sonara:               # a real HTTP server on localhost
     sonara.tracks.append({"id": "t1", "title": "Song", "artists": [{"name": "A"}]})
@@ -19,6 +24,7 @@ with MockSonara() as sonara:               # a real HTTP server on localhost
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import hashlib
 import json
@@ -34,6 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self
 from urllib.parse import parse_qs, urlencode
 
+from sonara_sdk import storage as store
 from sonara_sdk.module import PREFIX, Module, sign
 from sonara_sdk.socket import CLOSE, PING, PONG, TEXT, FrameReader, MessageAssembler, accept_key, encode_frame
 
@@ -105,6 +112,11 @@ class SonaraHarness:
     def health(self) -> dict[str, Any]:
         return self.call("GET", "/health")[1]
 
+    def storage(self, key: str) -> StorageHarness:
+        """Call the storage adapter registered as ``key`` the way Sonara does (signed, through
+        :meth:`Module.handle_stream`)."""
+        return StorageHarness(self, key)
+
     def automation(self, action: str, config: dict[str, Any] | None = None, *, dry_run: bool = False,
                    test: bool | None = None, user_id: str | None = "u1", scope: str = "personal",
                    execution_id: str | None = None, attempt: int = 1) -> dict[str, Any]:  # fmt: skip
@@ -117,6 +129,156 @@ class SonaraHarness:
                                                                             "context": context}, user_id=user_id)  # fmt: skip
         assert status in (200, 404), data
         return data
+
+
+class StorageHarness:
+    """Signed storage calls to one adapter: the JSON calls answer ``(status, json)``, :meth:`read`
+    ``(status, headers, bytes)``. ``timestamp`` and ``secret`` override the signature (to test refusals)."""
+
+    def __init__(self, harness: SonaraHarness, key: str) -> None:
+        self.harness, self.key = harness, key
+
+    def path(self, operation: str) -> str:
+        return PREFIX + store.PATH.format(key=self.key, operation=operation)
+
+    def _headers(self, method: str, path: str, signed: bytes, timestamp: str | None,
+                 secret: str | None) -> dict[str, str]:  # fmt: skip
+        ts = timestamp or str(int(time.time()))
+        return {"X-Sonara-Module": self.harness.module.id, "X-Sonara-Timestamp": ts,
+                "X-Sonara-Signature": sign(secret or self.harness.secret, ts, method, path, signed)}  # fmt: skip
+
+    def call(self, operation: str, body: dict[str, Any], *, timestamp: str | None = None,
+             secret: str | None = None) -> store.Response:  # fmt: skip
+        """A JSON call (``test``, ``list``, ``head``, ``copy``, ``delete``, ``usage`` or ``read``)."""
+        path, raw = self.path(operation), json.dumps(body).encode()
+        return self.harness.module.handle_stream("POST", path, self._headers("POST", path, raw, timestamp, secret), raw)
+
+    def _json(self, operation: str, body: dict[str, Any], **signature: Any) -> tuple[int, dict[str, Any]]:
+        answer = self.call(operation, body, **signature)
+        return answer.status, json.loads(answer.read() or b"{}")
+
+    def test(self, config: dict[str, Any], prefix: str = "", **signature: Any) -> tuple[int, dict[str, Any]]:
+        return self._json("test", {"config": config, "prefix": prefix}, **signature)
+
+    def list(self, config: dict[str, Any], prefix: str = "", cursor: str | None = None, limit: int = 1000,
+             **signature: Any) -> tuple[int, dict[str, Any]]:  # fmt: skip
+        return self._json("list", {"config": config, "prefix": prefix, "cursor": cursor, "limit": limit}, **signature)
+
+    def list_all(self, config: dict[str, Any], prefix: str = "", limit: int = 1000) -> builtins.list[dict[str, Any]]:
+        """Every object under ``prefix``, page by page (asserts each page answers 200)."""
+        objects, cursor = [], None
+        while True:
+            status, page = self.list(config, prefix, cursor, limit)
+            assert status == 200, page
+            objects += page["objects"]
+            cursor = page["cursor"]
+            if not cursor:
+                return objects
+
+    def head(self, config: dict[str, Any], key: str, **signature: Any) -> tuple[int, dict[str, Any]]:
+        return self._json("head", {"config": config, "key": key}, **signature)
+
+    def read(self, config: dict[str, Any], key: str, start: int = 0, end: int | None = None,
+             **signature: Any) -> tuple[int, dict[str, str], bytes]:  # fmt: skip
+        answer = self.call("read", {"config": config, "key": key, "start": start, "end": end}, **signature)
+        return answer.status, answer.headers, answer.read()
+
+    def write(self, config: dict[str, Any], key: str, data: bytes | builtins.list[bytes], *, sha256: str | None = None,
+              size: int | None = None, timestamp: str | None = None, secret: str | None = None,
+              headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:  # fmt: skip
+        """``PUT …/objects`` with ``data`` (bytes, or a list of chunks); ``sha256`` and ``size`` default to the
+        data's own, so pass others to test a mismatch."""
+        chunks = [data] if isinstance(data, bytes) else list(data)
+        whole = b"".join(chunks)
+        value = store.request_header(config, key, len(whole) if size is None else size,
+                                     sha256 or hashlib.sha256(whole).hexdigest())  # fmt: skip
+        path = self.path("objects")
+        sent = self._headers("PUT", path, value.encode(), timestamp, secret)
+        sent[store.REQUEST_HEADER] = value
+        sent.update(headers or {})
+        answer = self.harness.module.handle_stream("PUT", path, sent, iter(chunks))
+        return answer.status, json.loads(answer.read() or b"{}")
+
+    def copy(self, config: dict[str, Any], source_key: str, dest_key: str,
+             **signature: Any) -> tuple[int, dict[str, Any]]:  # fmt: skip
+        return self._json("copy", {"config": config, "source_key": source_key, "dest_key": dest_key}, **signature)
+
+    def delete(self, config: dict[str, Any], key: str, **signature: Any) -> tuple[int, dict[str, Any]]:
+        return self._json("delete", {"config": config, "key": key}, **signature)
+
+    def usage(self, config: dict[str, Any], **signature: Any) -> tuple[int, dict[str, Any]]:
+        return self._json("usage", {"config": config}, **signature)
+
+
+class MemoryStorage:
+    """An in-memory storage adapter, for tests and as a reference: sorted listing with the last key as the cursor,
+    ranged reads in 64 KiB chunks, copies and deletes. ``fail`` (a StorageError) is raised by every call while set;
+    ``calls`` records ``(operation, key)``."""
+
+    def __init__(self, objects: dict[str, bytes] | None = None) -> None:
+        self.objects: dict[str, tuple[bytes, datetime]] = {}
+        self.calls: list[tuple[str, str]] = []
+        self.fail: Exception | None = None
+        for key, data in (objects or {}).items():
+            self.objects[key] = (data, datetime.now(UTC))
+
+    def _call(self, operation: str, key: str = "") -> None:
+        self.calls.append((operation, key))
+        if self.fail is not None:
+            raise self.fail
+
+    def _info(self, key: str) -> store.StorageObject:
+        if key not in self.objects:
+            raise store.ObjectNotFound(f"{key} doesn't exist.")
+        data, modified = self.objects[key]
+        return store.StorageObject(key=key, size=len(data), last_modified=modified,
+                                   etag=hashlib.md5(data, usedforsecurity=False).hexdigest())  # fmt: skip
+
+    def test(self, config: dict[str, Any], prefix: str) -> store.TestResult:
+        self._call("test", prefix)
+        return store.TestResult(ok=True, detail="In memory.", capabilities={"write": True, "usage": True})
+
+    def list(self, config: dict[str, Any], prefix: str, cursor: str | None, limit: int) -> store.ListPage:
+        self._call("list", prefix)
+        keys = sorted(k for k in self.objects if k.startswith(prefix) and (cursor is None or k > cursor))
+        page = keys[:limit]
+        return store.ListPage([self._info(k) for k in page], page[-1] if len(keys) > limit else None)
+
+    def head(self, config: dict[str, Any], key: str) -> store.StorageObject:
+        self._call("head", key)
+        return self._info(key)
+
+    def read(self, config: dict[str, Any], key: str, start: int, end: int) -> Any:
+        self._call("read", key)
+        data = self.objects[key][0] if key in self.objects else None
+        if data is None:
+            raise store.ObjectNotFound(f"{key} doesn't exist.")
+        for offset in range(start, end + 1, 65536):
+            yield data[offset : min(offset + 65536, end + 1)]
+
+    def write(self, config: dict[str, Any], key: str, stream: store.UploadStream, size: int,
+              sha256: str) -> store.StorageObject:  # fmt: skip
+        self._call("write", key)
+        self.objects[key] = (stream.read(), datetime.now(UTC))
+        return self._info(key)
+
+    def copy(self, config: dict[str, Any], source_key: str, dest_key: str) -> store.StorageObject:
+        self._call("copy", source_key)
+        self.objects[dest_key] = (self._data(source_key), datetime.now(UTC))
+        return self._info(dest_key)
+
+    def delete(self, config: dict[str, Any], key: str) -> None:
+        self._call("delete", key)
+        self.objects.pop(key, None)
+
+    def usage(self, config: dict[str, Any]) -> store.Usage:
+        self._call("usage")
+        return store.Usage(sum(len(d) for d, _ in self.objects.values()), len(self.objects))
+
+    def _data(self, key: str) -> bytes:
+        if key not in self.objects:
+            raise store.ObjectNotFound(f"{key} doesn't exist.")
+        return self.objects[key][0]
 
 
 def _error(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:

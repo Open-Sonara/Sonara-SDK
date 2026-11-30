@@ -1,7 +1,7 @@
 {
   "name": "sonara-sdk",
-  "version": "1.0.0",
-  "description": "TypeScript/JavaScript SDK for Sonara: API client, events, module toolkit, UI blocks, manifests and a mock server.",
+  "version": "1.1.0",
+  "description": "TypeScript/JavaScript SDK for Sonara: API client, events, module toolkit, storage adapters, UI blocks, manifests and a mock server.",
   "license": "MIT",
   "author": "Zoey Hart",
   "homepage": "https://github.com/Open-Sonara/Sonara-SDK",

@@ -4,7 +4,7 @@ The Python SDK for [Sonara](https://github.com/Open-Sonara/Sonara). It covers th
 
 - **Calling the API.** `SonaraClient` works with an API key or a module's service key. Errors come back typed, and rate-limited calls are retried.
 - **Receiving events.** `events()` reads server-sent events, and `socket_events()` the WebSocket (standard library only). Both resume where they left off after a reconnect.
-- **Writing modules.** `Module` handles signature checks, hooks, health, declarative UI pages, slots, seek bar markers, context actions, catalog provider and recognition operations, the files of custom components, and a small HTTP server that needs nothing outside the standard library. Recognition modules granted `recognition:audio` read the clip Sonara sends with `request.audio()`.
+- **Writing modules.** `Module` handles signature checks, hooks, health, declarative UI pages, slots, seek bar markers, context actions, catalog provider and recognition operations, storage adapters, the files of custom components, and a small HTTP server that needs nothing outside the standard library. Recognition modules granted `recognition:audio` read the clip Sonara sends with `request.audio()`.
 
 It also includes manifest helpers, JSON logging, a mock Sonara server (REST, server-sent events and WebSocket) and a test harness. The `sonara-registry` tool publishes modules in a module directory.
 
@@ -122,6 +122,81 @@ module.fire("new_episode", {"title": "Episode 12"})  # after activation
 Sonara calls an action with a signed `POST /sonara/v1/automation/actions/<id>`: the handler gets `request.config` (expressions rendered, secrets decrypted) and `request.context` (`execution_id`, `workflow_id`, `node_id`, `step_id`, `attempt`, `test`, `dry_run`, `scope`, `user_id`). Return the outputs (a dict) or an `ActionResult`, or raise `ActionError(code, message, retry=…)`; answers stay under 256 KB and within the action's `timeout_ms` (default 10 s). **Declare `dry_run=True` only if the handler changes nothing when `request.dry_run` is set**: Sonara skips other actions in test runs, and the SDK never runs them in one. A condition is an action whose output holds a boolean, followed by an If node.
 
 `module.fire()` (or `SonaraClient.fire_trigger()`) starts workflows with `trigger.module.<module id>.<trigger id>`. With `user_id=` the event is about one person: only their workflows receive it, and only when they share their activity with modules. When an action call causes the event, pass `execution_id=request.execution_id`, so Sonara's loop protection knows which run it came from. `Manifest.check()` checks the `automation` section like the server; `SonaraHarness.automation()` calls an action as Sonara does and `MockSonara` records fired triggers in `fired`. See [Automation](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#automation-sonara-flow).
+
+## Storage adapters
+
+A module can be a place where Sonara keeps media: Sonara lists, reads, writes, copies and deletes objects through it, and streams them to listeners through itself. WebDAV, SFTP and Azure Blob Storage are built this way in [Sonara-Modules](https://github.com/Open-Sonara/Sonara-Modules). Register a provider object, put `module.storage_manifest()` in the manifest's `storage` section, and ask for the `storage:adapter` permission and the `storage_integration` capability:
+
+```python
+from datetime import UTC, datetime
+from pathlib import Path
+
+from sonara_sdk import ListPage, Module, ObjectNotFound, StorageObject
+
+module = Module("community.example.folder")
+
+
+class Folder:
+    """Objects as files under a folder (a minimal adapter: no paging, no error mapping beyond not found)."""
+
+    def _path(self, config, key):
+        return Path(config["root"]) / key  # the SDK has already refused keys with .., empty or absolute segments
+
+    def _object(self, config, key):
+        stat = self._path(config, key).stat()  # FileNotFoundError answers not_found
+        return StorageObject(key, stat.st_size, datetime.fromtimestamp(stat.st_mtime, UTC), etag=str(stat.st_mtime_ns))
+
+    def list(self, config, prefix, cursor, limit):
+        root = Path(config["root"])
+        keys = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+        return ListPage([self._object(config, k) for k in keys if k.startswith(prefix)][:limit], None)
+
+    def head(self, config, key):
+        return self._object(config, key)
+
+    def read(self, config, key, start, end):  # end is inclusive
+        with self._path(config, key).open("rb") as file:
+            file.seek(start)
+            left = end - start + 1
+            while left > 0 and (chunk := file.read(min(left, 1 << 20))):
+                left -= len(chunk)
+                yield chunk
+
+    def write(self, config, key, stream, size, sha256):  # the SDK verified size and SHA-256 already
+        path = self._path(config, key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as file:
+            for chunk in stream:
+                file.write(chunk)
+        return self._object(config, key)
+
+    def delete(self, config, key):
+        self._path(config, key).unlink(missing_ok=True)
+
+
+module.storage_provider(
+    "folder",
+    Folder(),
+    name="Folder",
+    config_schema={"root": {"type": "string", "title": "Folder", "required": True}},
+    capabilities=["list", "head", "read", "range_read", "write", "delete"],
+)
+MANIFEST.update(
+    capabilities=["storage_integration"], permissions=["storage:adapter"], storage=module.storage_manifest()
+)
+module.serve(port=8080)
+```
+
+What the SDK does for you:
+
+- **Calls.** Sonara signs every storage call like any other request and sends the location's settings with each one (`config`, secrets included). It calls `POST /sonara/v1/storage/<key>/test|list|head|copy|delete|usage` with JSON, `POST …/read` for bytes and `PUT …/objects` for uploads. Keys are full object keys under the adapter's root: the location's prefix is already part of them. The SDK refuses keys with `..`, `.` or empty segments, a leading `/` or control characters.
+- **Reads.** The SDK asks `head` for the size, answers `416` past the end, and calls `read(config, key, start, end)` with a concrete inclusive `end`. It answers `200`, or `206` with `Content-Range`, and streams what `read` yields (bytes, an iterable of bytes, or a file object). If `read` stops early, the connection is closed, so Sonara never takes a short answer for the whole object.
+- **Uploads.** The upload's `X-Sonara-Storage-Request` header carries `base64url(JSON {config, key, size, sha256})`, and the signature covers `"<ts>.PUT.<path>.<that header>"` instead of the body. The SDK keeps the body in a temporary file (memory below 8 MiB) while hashing it, and calls `write` only when the size and SHA-256 match; otherwise it answers 400 and keeps nothing. `write` gets an `UploadStream`: a seekable file object that iterates in 1 MiB chunks, with `size` and `sha256`. Uploads larger than `max_object_mb` are refused with 413 before they are read. Keep enough free space in the temporary folder (`TMPDIR`) for the largest upload.
+- **Errors.** Raise `ObjectNotFound` (404 `not_found`), `AccessDenied` (403 `access_denied`), `ProviderUnavailable` (503 `unavailable`), `ObjectArchived`, `PreconditionFailed`, `QuotaExceeded` or `NotSupported` from `sonara_sdk.storage`. `FileNotFoundError`, `PermissionError`, `TimeoutError` and `ConnectionError` map the same way. Answers are `{"error": code, "message": text}`, and every secret value of the configuration is replaced by `***` in messages and logs. An unknown provider key answers `unavailable`, never `not_found`, so Sonara never marks files missing because of a misconfigured module.
+- **Optional parts.** `test(config, prefix)` returns a `TestResult(ok, detail, capabilities)`; without it the test lists one object. `copy`, `delete` and `usage` (a `Usage(used_bytes, object_count)`, or None when unknown) answer `not_supported` when missing. Declare `server_side_copy` only when `copy` runs inside the storage service; otherwise Sonara copies by reading and writing.
+- **Other frameworks.** Storage calls stream, so use `module.handle_stream(method, path, headers, body)`: `body` is bytes, a file object or an iterable of chunks, and the answer's `body` is an iterable of chunks. `handle_raw()` works too, with whole bodies in memory.
+
+`Manifest.check()` checks the `storage` section like the server: provider keys, names, `config_schema`, capabilities (every adapter needs `list`, `head` and `read`) and `max_object_mb`. `SonaraHarness.storage("folder")` calls an adapter as Sonara does (`test`, `list`, `list_all`, `head`, `read`, `write`, `copy`, `delete`, `usage`), and `sonara_sdk.testing.MemoryStorage` is an in-memory adapter to test against. See [Storage adapters](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#storage-adapters) for the protocol.
 
 ## Slots and seek bar markers
 

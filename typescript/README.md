@@ -99,6 +99,59 @@ Sonara calls an action with a signed `POST /sonara/v1/automation/actions/<id>`: 
 
 `module.fire()` (or `client.fireTrigger()`) starts workflows with `trigger.module.<module id>.<trigger id>`. With `{ userId }` the event is about one person: only their workflows receive it, and only when they share their activity with modules. When an action call causes the event, pass `{ executionId: request.executionId }`, so Sonara's loop protection knows which run it came from. `checkManifest` checks the `automation` section like the server; `harness.automation()` calls an action as Sonara does and `MockSonara` records fired triggers in `fired`. See [Automation](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#automation-sonara-flow).
 
+## Storage adapters
+
+A module can be a place where Sonara keeps media: Sonara lists, reads, writes, copies and deletes objects through it, and streams them to listeners through itself. Register a provider with `module.storageProvider()`, put `module.storageManifest()` in the manifest's `storage` section, and ask for the `storage:adapter` permission and the `storage_integration` capability:
+
+```ts
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, readdir, stat, unlink } from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { Module } from "sonara-sdk/module";
+
+const module = new Module("community.example.folder");
+const path = (config: Record<string, unknown>, key: string) => join(String(config.root), key); // keys are already checked
+const object = async (config: Record<string, unknown>, key: string) => {
+  const info = await stat(path(config, key)); // ENOENT answers not_found
+  return { key, size: info.size, last_modified: info.mtime, etag: String(info.mtimeMs) };
+};
+
+module.storageProvider("folder", {
+  name: "Folder",
+  config_schema: { root: { type: "string", title: "Folder", required: true } },
+  capabilities: ["list", "head", "read", "range_read", "write", "delete"],
+}, {
+  async list(config, prefix, _cursor, limit) {
+    const root = String(config.root);
+    const files = (await readdir(root, { recursive: true, withFileTypes: true })).filter((e) => e.isFile());
+    const keys = files.map((e) => relative(root, join(e.parentPath, e.name)).split("\\").join("/")).filter((k) => k.startsWith(prefix)).sort();
+    return { objects: await Promise.all(keys.slice(0, limit).map((k) => object(config, k))), cursor: null };
+  },
+  head: (config, key) => object(config, key),
+  read: (config, key, start, end) => createReadStream(path(config, key), { start, end }), // end is inclusive
+  async write(config, key, stream) { // the SDK verified size and SHA-256 already
+    await mkdir(dirname(path(config, key)), { recursive: true });
+    await pipeline(stream, createWriteStream(path(config, key)));
+    return object(config, key);
+  },
+  delete: (config, key) => unlink(path(config, key)).catch(() => undefined),
+});
+const manifest = { ...rest, capabilities: ["storage_integration"], permissions: ["storage:adapter"], storage: module.storageManifest() };
+module.serve(8080);
+```
+
+What the SDK does for you:
+
+- **Calls.** Sonara signs every storage call like any other request and sends the location's settings with each one (`config`, secrets included): `POST /sonara/v1/storage/<key>/test|list|head|copy|delete|usage` with JSON, `POST …/read` for bytes and `PUT …/objects` for uploads. Keys are full object keys under the adapter's root (the location's prefix is part of them), and the SDK refuses keys with `..`, `.` or empty segments, a leading `/` or control characters.
+- **Reads.** The SDK asks `head` for the size, answers `416` past the end, and calls `read(config, key, start, end)` with a concrete inclusive `end`. It answers `200`, or `206` with `Content-Range`, and streams what `read` returns (bytes, an iterable or async iterable of bytes, or a Node `Readable`). If `read` stops early, the connection is closed.
+- **Uploads.** `X-Sonara-Storage-Request` carries `base64url(JSON { config, key, size, sha256 })`, and the signature covers `"<ts>.PUT.<path>.<that header>"` instead of the body. The SDK keeps the body in a temporary file (memory below 8 MiB, mode 0600) while hashing it, and calls `write` only when the size and SHA-256 match; otherwise it answers 400 and keeps nothing. `write` gets the verified upload as a `Readable` and the SHA-256 in lower-case hex. Uploads larger than `max_object_mb` are refused with 413 before they are read. The built-in server accepts headers up to 64 KB, because the upload header carries the settings.
+- **Errors.** Throw `ObjectNotFound` (404 `not_found`), `AccessDenied` (403 `access_denied`), `ProviderUnavailable` (503 `unavailable`), `ObjectArchived`, `PreconditionFailed`, `QuotaExceeded` or `NotSupported`. Node errors with `ENOENT`, `EACCES`/`EPERM` and network codes map the same way. Every secret value of the configuration is replaced by `***` in messages and logs. An unknown provider key answers `unavailable`, never `not_found`.
+- **Optional parts.** `test(config, prefix)` returns `{ ok, detail, capabilities }`; without it the test lists one object. `copy`, `delete` and `usage` answer `not_supported` when missing. Declare `server_side_copy` only when `copy` runs inside the storage service.
+- **Other frameworks.** Storage calls stream: use `module.handleStorage(method, path, headers, body)`, where `body` can be Node's `IncomingMessage`, and the answer's `body` is an async iterable. `handleRaw()` works too, with whole bodies in memory.
+
+`checkManifest()` and `checkStorage()` check the `storage` section like the server. `harness.storage("folder")` calls an adapter as Sonara does (`test`, `list`, `listAll`, `head`, `read`, `write`, `copy`, `delete`, `usage`), and `MemoryStorage` in `sonara-sdk/testing` is an in-memory adapter to test against. See [Storage adapters](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#storage-adapters) for the protocol.
+
 ## Slots and seek bar markers
 
 A slot item puts content in one of the web app's places: Home, an album, artist or playlist page, track details, Now Playing, the player bar. Sonara asks for it with the place's context as a query parameter, which arrives in `request.query`:

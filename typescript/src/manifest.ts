@@ -1,4 +1,5 @@
 import { checkAutomation, type Automation } from "./automation.js";
+import { checkStorage, type Storage } from "./storage.js";
 
 /**
  * Module manifest types and an offline check. The server validates strictly; `POST /api/v1/modules/validate`
@@ -9,7 +10,7 @@ export const PERMISSIONS = [
   "library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
   "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
   "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload", "analysis:write",
-  "notifications:read", "automation:triggers", "automation:actions",
+  "notifications:read", "automation:triggers", "automation:actions", "storage:adapter",
 ] as const;
 
 /** Scopes only a module's service key gets (personal API keys can't use the endpoints behind them). */
@@ -29,6 +30,9 @@ export const EVENTS = [
   "track.liked", "track.disliked", "playlist.track_added", "artist.followed", "user.preference_changed",
   "maintenance.completed", "storage.threshold_reached", "backup.completed", "integration.unavailable",
   "module.installed", "module.updated", "job.failed",
+  // Sonara Storage (Phase 31)
+  "storage.quota_exceeded", "storage.provider_unavailable", "storage.provider_recovered", "storage.cache_threshold_reached",
+  "storage.replication_completed", "storage.migration_completed", "storage.integrity_failed",
 ] as const;
 
 export const CAPABILITIES = [
@@ -38,7 +42,7 @@ export const CAPABILITIES = [
   "export_provider", "theme", "authentication_integration",
 ] as const;
 
-export const UNSUPPORTED_CAPABILITIES = ["storage_integration", "authentication_integration"] as const;
+export const UNSUPPORTED_CAPABILITIES = ["authentication_integration"] as const;
 
 export const FRONTEND_KEYS = [
   "sidebar", "settings_panels", "dashboard_cards", "context_actions", "page_actions", "import_providers",
@@ -215,6 +219,8 @@ export interface Manifest {
   assets?: Assets;
   /** Sonara Flow: workflow triggers the module fires and actions workflows call (`module.automationManifest()`). */
   automation?: Automation;
+  /** Storage adapters Sonara can keep media in (`module.storageManifest()`; needs `storage:adapter`). */
+  storage?: Storage;
 }
 
 const ID = /^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/;
@@ -286,7 +292,7 @@ export function checkManifest(manifest: Manifest): string[] {
   if (manifest.events?.length && !permissions.includes("events:subscribe"))
     problems.push("events need the events:subscribe permission");
   return [...problems, ...configProblems(manifest.config_schema), ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets),
-    ...checkAutomation(manifest.automation, permissions)];
+    ...checkAutomation(manifest.automation, permissions), ...checkStorage(manifest.storage, permissions, manifest.capabilities ?? [], manifest.runtime)];
 }
 
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);

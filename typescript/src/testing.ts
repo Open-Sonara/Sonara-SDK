@@ -7,6 +7,11 @@
  * await harness.ui("/slots/facts", undefined, { album_id: "a1" }); // slot and marker requests carry their context
  * const file = await harness.asset("index.html");          // a file of new Module(id, { assetsDir })
  * const answer = await harness.automation("tag", { tag: "news" }, { dryRun: true }); // a workflow action
+ * const disk = harness.storage("disk");                    // a storage adapter, as Sonara calls it
+ * const { status, body } = await disk.list({ root: "/music" }, "Albums/");
+ * const range = await disk.read({ root: "/music" }, "Albums/a.flac", 0, 1023); // { status, headers, data }
+ * await disk.write({ root: "/music" }, "Albums/b.flac", bytes); // a signed PUT with size and SHA-256
+ * module.storageProvider("memory", { name: "Memory" }, new MemoryStorage()); // an in-memory adapter for tests
  *
  * const sonara = await MockSonara.start();                 // a real HTTP server on localhost
  * sonara.tracks.push({ id: "t1", title: "Song", artists: [{ name: "A" }] });
@@ -26,6 +31,8 @@ import type { Duplex } from "node:stream";
 import { AUTOMATION_MAX_PAYLOAD_BYTES, AUTOMATION_RESERVED_PAYLOAD_KEYS } from "./automation.js";
 import type { Track } from "./client.js";
 import { PREFIX, sign, type Module, type RawResponse } from "./module.js";
+import { ObjectNotFound, STORAGE_PATH, STORAGE_REQUEST_HEADER, storageRequestHeader, type ListPage, type StorageObject, type StorageProvider, type StorageTestResult, type StorageUsage } from "./storage.js";
+import { collect } from "./storage-server.js";
 import { FrameReader, MessageAssembler, OPCODES, acceptKey, encodeFrame } from "./socket.js";
 
 /** The event channels Sonara has (the part of an event type before the first dot). */
@@ -110,6 +117,11 @@ export class SonaraHarness {
     return (await this.call("GET", "/health")).body;
   }
 
+  /** Call the storage adapter registered as `key` the way Sonara does (signed, through `module.handleStorage()`). */
+  storage(key: string): StorageHarness {
+    return new StorageHarness(this, key);
+  }
+
   /**
    * Call a workflow action as Sonara Flow does (`POST /sonara/v1/automation/actions/<action>`): the answer,
    * `{ outputs, would? }` or `{ error: { code, message, retry } }`. A dry run is a test run.
@@ -124,6 +136,173 @@ export class SonaraHarness {
     const { status, body } = await this.call("POST", `/automation/actions/${action}`, { action, config, context }, { userId: userId ?? undefined });
     if (status !== 200 && status !== 404) throw new Error(`automation ${action}: ${status} ${JSON.stringify(body)}`);
     return body;
+  }
+}
+
+/** Overrides of a storage call's signature, to test refusals. */
+export interface SignatureOptions {
+  timestamp?: string;
+  secret?: string;
+}
+
+/**
+ * Signed storage calls to one adapter: the JSON calls answer `{ status, body }`, `read` `{ status, headers, data }`.
+ */
+export class StorageHarness {
+  constructor(readonly harness: SonaraHarness, readonly key: string) {}
+
+  path(operation: string): string {
+    return PREFIX + STORAGE_PATH.replace("{key}", this.key).replace("{operation}", operation);
+  }
+
+  private headers(method: string, path: string, signed: string, options: SignatureOptions): Record<string, string> {
+    const ts = options.timestamp ?? String(Math.floor(Date.now() / 1000));
+    return { "X-Sonara-Module": this.harness.module.id, "X-Sonara-Timestamp": ts, "X-Sonara-Signature": sign(options.secret ?? this.harness.secret, ts, method, path, signed) };
+  }
+
+  /** A JSON call (`test`, `list`, `head`, `copy`, `delete`, `usage` or `read`), answered as a stream. */
+  call(operation: string, body: Record<string, unknown>, options: SignatureOptions = {}) {
+    const path = this.path(operation);
+    const raw = JSON.stringify(body);
+    return this.harness.module.handleStorage("POST", path, this.headers("POST", path, raw, options), raw);
+  }
+
+  private async json(operation: string, body: Record<string, unknown>, options: SignatureOptions = {}): Promise<{ status: number; body: any }> {
+    const answer = await this.call(operation, body, options);
+    const raw = Buffer.from(await collect(answer)).toString("utf8");
+    return { status: answer.status, body: raw ? JSON.parse(raw) : {} };
+  }
+
+  test(config: Record<string, unknown>, prefix = "", options: SignatureOptions = {}) {
+    return this.json("test", { config, prefix }, options);
+  }
+
+  list(config: Record<string, unknown>, prefix = "", cursor: string | null = null, limit = 1000, options: SignatureOptions = {}) {
+    return this.json("list", { config, prefix, cursor, limit }, options);
+  }
+
+  /** Every object under `prefix`, page by page (throws when a page doesn't answer 200). */
+  async listAll(config: Record<string, unknown>, prefix = "", limit = 1000): Promise<any[]> {
+    const objects: any[] = [];
+    let cursor: string | null = null;
+    do {
+      const { status, body }: { status: number; body: any } = await this.list(config, prefix, cursor, limit);
+      if (status !== 200) throw new Error(`list: ${status} ${JSON.stringify(body)}`);
+      objects.push(...body.objects);
+      cursor = body.cursor;
+    } while (cursor);
+    return objects;
+  }
+
+  head(config: Record<string, unknown>, key: string, options: SignatureOptions = {}) {
+    return this.json("head", { config, key }, options);
+  }
+
+  async read(config: Record<string, unknown>, key: string, start = 0, end: number | null = null, options: SignatureOptions = {}) {
+    const answer = await this.call("read", { config, key, start, end }, options);
+    return { status: answer.status, headers: answer.headers, data: Buffer.from(await collect(answer)) };
+  }
+
+  /** `PUT …/objects` with `data` (bytes or chunks); `sha256` and `size` default to the data's own. */
+  async write(config: Record<string, unknown>, key: string, data: Uint8Array | Uint8Array[], options: SignatureOptions & { sha256?: string; size?: number; headers?: Record<string, string> } = {}) {
+    const chunks = data instanceof Uint8Array ? [data] : data;
+    const whole = Buffer.concat(chunks);
+    const value = storageRequestHeader(config, key, options.size ?? whole.length, options.sha256 ?? createHash("sha256").update(whole).digest("hex"));
+    const path = this.path("objects");
+    const headers = { ...this.headers("PUT", path, value, options), [STORAGE_REQUEST_HEADER]: value, ...(options.headers ?? {}) };
+    const answer = await this.harness.module.handleStorage("PUT", path, headers, chunks);
+    const raw = Buffer.from(await collect(answer)).toString("utf8");
+    return { status: answer.status, body: raw ? JSON.parse(raw) : {} };
+  }
+
+  copy(config: Record<string, unknown>, sourceKey: string, destKey: string, options: SignatureOptions = {}) {
+    return this.json("copy", { config, source_key: sourceKey, dest_key: destKey }, options);
+  }
+
+  delete(config: Record<string, unknown>, key: string, options: SignatureOptions = {}) {
+    return this.json("delete", { config, key }, options);
+  }
+
+  usage(config: Record<string, unknown>, options: SignatureOptions = {}) {
+    return this.json("usage", { config }, options);
+  }
+}
+
+/**
+ * An in-memory storage adapter, for tests and as a reference: sorted listing with the last key as the cursor, ranged
+ * reads in 64 KiB chunks, copies and deletes. `fail` is thrown by every call while set; `calls` records
+ * `[operation, key]`.
+ */
+export class MemoryStorage implements StorageProvider {
+  readonly objects = new Map<string, { data: Buffer; modified: Date }>();
+  readonly calls: [string, string][] = [];
+  fail: unknown = null;
+
+  constructor(objects: Record<string, Uint8Array> = {}) {
+    for (const [key, data] of Object.entries(objects)) this.objects.set(key, { data: Buffer.from(data), modified: new Date() });
+  }
+
+  private record(operation: string, key = ""): void {
+    this.calls.push([operation, key]);
+    if (this.fail) throw this.fail;
+  }
+
+  private info(key: string): StorageObject {
+    const found = this.objects.get(key);
+    if (!found) throw new ObjectNotFound(`${key} doesn't exist.`);
+    return { key, size: found.data.length, last_modified: found.modified, etag: createHash("md5").update(found.data).digest("hex") };
+  }
+
+  test(_config: Record<string, unknown>, prefix: string): StorageTestResult {
+    this.record("test", prefix);
+    return { ok: true, detail: "In memory.", capabilities: { write: true, usage: true } };
+  }
+
+  list(_config: Record<string, unknown>, prefix: string, cursor: string | null, limit: number): ListPage {
+    this.record("list", prefix);
+    const keys = [...this.objects.keys()].filter((k) => k.startsWith(prefix) && (cursor === null || k > cursor)).sort();
+    const page = keys.slice(0, limit);
+    return { objects: page.map((k) => this.info(k)), cursor: keys.length > limit ? (page[page.length - 1] ?? null) : null };
+  }
+
+  head(_config: Record<string, unknown>, key: string): StorageObject {
+    this.record("head", key);
+    return this.info(key);
+  }
+
+  async *read(_config: Record<string, unknown>, key: string, start: number, end: number): AsyncGenerator<Uint8Array> {
+    this.record("read", key);
+    const found = this.objects.get(key);
+    if (!found) throw new ObjectNotFound(`${key} doesn't exist.`);
+    for (let offset = start; offset <= end; offset += 65536) yield found.data.subarray(offset, Math.min(offset + 65536, end + 1));
+  }
+
+  async write(_config: Record<string, unknown>, key: string, stream: AsyncIterable<Uint8Array>): Promise<StorageObject> {
+    this.record("write", key);
+    const parts: Uint8Array[] = [];
+    for await (const chunk of stream) parts.push(chunk);
+    this.objects.set(key, { data: Buffer.concat(parts), modified: new Date() });
+    return this.info(key);
+  }
+
+  copy(_config: Record<string, unknown>, sourceKey: string, destKey: string): StorageObject {
+    this.record("copy", sourceKey);
+    const found = this.objects.get(sourceKey);
+    if (!found) throw new ObjectNotFound(`${sourceKey} doesn't exist.`);
+    this.objects.set(destKey, { data: Buffer.from(found.data), modified: new Date() });
+    return this.info(destKey);
+  }
+
+  delete(_config: Record<string, unknown>, key: string): void {
+    this.record("delete", key);
+    this.objects.delete(key);
+  }
+
+  usage(): StorageUsage {
+    this.record("usage");
+    let used = 0;
+    for (const { data } of this.objects.values()) used += data.length;
+    return { used_bytes: used, object_count: this.objects.size };
   }
 }
 
