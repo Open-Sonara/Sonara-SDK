@@ -320,10 +320,11 @@ class Module:
             return 404, {"error": "not found"}
         if target.startswith(STORAGE_PREFIX):
             answer = store.handle(self, method, path, headers, body)
-            raw = answer.read()
             if answer.headers.get("Content-Type") != "application/json":
+                if answer.close is not None:
+                    answer.close()
                 return 400, {"error": "a binary answer: use handle_raw() or handle_stream()"}
-            return answer.status, json.loads(raw)
+            return answer.status, json.loads(answer.read())
         route = target[len(PREFIX) :]
         first_activation = route == "/activate" and self.secret is None
         if first_activation and not self.insecure_activation:

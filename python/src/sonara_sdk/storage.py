@@ -584,6 +584,8 @@ def handle(module: Module, method: str, path: str, headers: dict[str, str], body
             signed = _read_bytes(body)
         except StorageError as exc:
             return error(exc.code, exc.message)
+        except Exception:  # the connection broke while the body arrived
+            return error("invalid_request", "The request body couldn't be read.")
     if module.secret is None or not verify(module.secret, headers, method, path, signed):
         return error("bad_signature", "The request isn't signed by Sonara (or it's older than five minutes).")
     registered = module._storage.get(provider_key)

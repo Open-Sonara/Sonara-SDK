@@ -356,9 +356,11 @@ export class Module {
     if (!target.startsWith(PREFIX)) return { status: 404, body: { error: "not found" } };
     if (isStoragePath(target)) {
       const answer = await this.handleStorage(method, path, headers, body);
-      const raw = await collect(answer);
-      if (answer.headers["Content-Type"] !== "application/json") return { status: 400, body: { error: "a binary answer: use handleRaw() or handleStorage()" } };
-      return { status: answer.status, body: JSON.parse(Buffer.from(raw).toString("utf8")) };
+      if (answer.headers["Content-Type"] !== "application/json") {
+        await answer.close?.();
+        return { status: 400, body: { error: "a binary answer: use handleRaw() or handleStorage()" } };
+      }
+      return { status: answer.status, body: JSON.parse(Buffer.from(await collect(answer)).toString("utf8")) };
     }
     const route = target.slice(PREFIX.length);
     const firstActivation = route === "/activate" && this.secret === null;
