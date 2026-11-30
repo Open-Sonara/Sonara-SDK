@@ -1091,6 +1091,7 @@
     "needs": "storage:adapter",
     "capability": "storage_integration",
     "flavor": "<module_id>:<key>",
+    "flavor_max_length": 64,
     "key_pattern": "^[a-z][a-z0-9_]{1,31}$",
     "max_providers": 10,
     "provider_keys": [
