@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import IO, Any, Self
 
@@ -129,7 +129,7 @@ class SonaraClient:
         """Start an import from a music link (needs the ``imports:write`` scope)."""
         return dict(self.post("integrations/import", {"url": url, "name": name}))
 
-    # --- for modules: scans, files for the Inbox, analysis results ----------------------------------------------
+    # --- for modules: scans, files for the Inbox, analysis results, version types -------------------------------
     def start_scan(self, *, root_id: str | None = None, kind: str = "incremental") -> dict[str, Any]:
         """Start a library scan (``incremental`` or ``full``; one library folder or all). Needs the
         ``library:scan`` scope (modules: the ``library:scan`` permission). Answers the scan (``id``, ``state``…)."""
@@ -181,6 +181,19 @@ class SonaraClient:
     def analysis_results(self, track_id: str) -> list[dict[str, Any]]:
         """Every module's analysis result for a track (``library:read``)."""
         return list(self.get(f"tracks/{track_id}/analysis/modules")["items"])
+
+    def set_version_types(self, track_id: str, types: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        """Suggest version types for a track (``versions:write``, modules only): ``[{slug, confidence (0-1),
+        evidence?}]``, up to 10, each an active type (the module's own or Sonara's). It replaces what this module said
+        about the track before; each is kept as the module's source on the assignment, confirmed from Sonara's
+        ``type_auto_confirm`` setting (0.8 by default) and a suggestion below it. A person's decision is never
+        changed. Answers the track's assignments ``[{slug, status, origin, confidence, evidence, sources,
+        module_id}]``."""
+        return list(self.put(f"tracks/{track_id}/version-types/module", {"types": [dict(t) for t in types]}))
+
+    def clear_version_types(self, track_id: str) -> None:
+        """Withdraw everything this module said about a track's version types (``versions:write``)."""
+        self.delete(f"tracks/{track_id}/version-types/module")
 
 
 def events(base_url: str, api_key: str, *, since: int | None = None, channels: list[str] | None = None,

@@ -29,11 +29,12 @@ import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 
 import { AUTOMATION_MAX_PAYLOAD_BYTES, AUTOMATION_RESERVED_PAYLOAD_KEYS } from "./automation.js";
-import type { Track } from "./client.js";
+import type { Track, VersionTypeAssignment } from "./client.js";
 import { PREFIX, sign, type Module, type RawResponse } from "./module.js";
 import { ObjectNotFound, STORAGE_PATH, STORAGE_REQUEST_HEADER, storageRequestHeader, type ListPage, type StorageObject, type StorageProvider, type StorageTestResult, type StorageUsage } from "./storage.js";
 import { collect } from "./storage-server.js";
 import { FrameReader, MessageAssembler, OPCODES, acceptKey, encodeFrame } from "./socket.js";
+import { VERSION_TYPES_FIELDS, VERSION_TYPE_AUTO_CONFIRM, VERSION_TYPE_FIELDS, VERSION_TYPE_LIMITS } from "./versions.js";
 
 /** The event channels Sonara has (the part of an event type before the first dot). */
 export const CHANNELS = ["playback", "library", "playlist", "download", "workspace"] as const;
@@ -342,10 +343,12 @@ const errorBody = (code: string, message: string) => ({ error: { code, message }
 
 /**
  * A small in-memory Sonara API on localhost: tracks, search, playlists, now playing, library scans, Inbox uploads,
- * module analysis results, and real-time events. `emit()` records an event and sends it to every listener of its
- * channel: `GET /api/v1/events` (server-sent events, with `since` / `Last-Event-ID` replay) and the WebSocket
- * `/api/v1/ws` (hello, snapshot, subscribe with `since`, ping, events), both as Sonara speaks them. `channels` are the
- * channels the key may read; `dropConnections()` cuts every live connection (to test reconnecting).
+ * module analysis results and version type suggestions, workflow triggers, and real-time events. `emit()` records an
+ * event and sends it to every listener of its channel: `GET /api/v1/events` (server-sent events, with `since` /
+ * `Last-Event-ID` replay) and the WebSocket `/api/v1/ws` (hello, snapshot, subscribe with `since`, ping, events), both
+ * as Sonara speaks them. `channels` are the channels the key may read; `dropConnections()` cuts every live connection
+ * (to test reconnecting). `activeVersionTypes` limits the slugs a module may suggest (null: any); `versionTypes` keeps
+ * what it suggested per track.
  */
 export class MockSonara {
   tracks: Track[] = [];
@@ -358,6 +361,9 @@ export class MockSonara {
   scans: Record<string, unknown>[] = [];
   uploads: { filename: string; batch: string; complete: boolean; data: Buffer }[] = [];
   analysis = new Map<string, Record<string, unknown>>();
+  /** Recording versions: the active version types the module may suggest (null: any) and what it suggested, per track. */
+  activeVersionTypes: Set<string> | null = null;
+  versionTypes = new Map<string, { slug: string; confidence: number; evidence: string }[]>();
   /** Sonara Flow: the triggers the module may fire (null: any) and the events it fired, as received. */
   triggers: Set<string> | null = null;
   fired: { event_id: string; trigger: string; payload: Record<string, unknown>; user_id: string | null; execution_id: string | null }[] = [];
@@ -607,6 +613,8 @@ export class MockSonara {
         return [200, { module_id: "mock", module: "Mock module", values: { ...body }, conflicts: [] }];
       }
     }
+    const versionTypes = /^\/tracks\/([^/]+)\/version-types\/module$/.exec(path);
+    if (versionTypes && (method === "PUT" || method === "DELETE")) return this.suggestVersionTypes(method, versionTypes[1] ?? "", body);
     if (method === "GET" && path.startsWith("/tracks/")) {
       const found = this.tracks.find((t) => t.id === path.split("/")[2]);
       return found ? [200, found] : notFound("Track not found.");
@@ -650,6 +658,38 @@ export class MockSonara {
     return notFound(`${method} ${path} is not mocked`);
   }
 
+  /** `PUT`/`DELETE /api/v1/tracks/{id}/version-types/module`, checked like Sonara checks them. */
+  private suggestVersionTypes(method: string, trackId: string, body: Record<string, unknown>): [number, unknown] {
+    const invalid = (fields: Record<string, string[]>): [number, unknown] =>
+      [422, { error: { code: "validation_error", message: "Invalid input.", details: { fields } } }];
+    const fields: Record<string, string[]> = {};
+    const types = method === "PUT" && Array.isArray(body["types"]) ? (body["types"] as unknown[]) : [];
+    if (method === "PUT") {
+      for (const key of Object.keys(body)) if (!(VERSION_TYPES_FIELDS as readonly string[]).includes(key)) fields[key] = ["unknown field"];
+      if (!Array.isArray(body["types"])) fields["types"] = ["a list of {slug, confidence, evidence?}"];
+      else if (types.length > VERSION_TYPE_LIMITS.assign) fields["types"] = [`at most ${VERSION_TYPE_LIMITS.assign}`];
+      types.forEach((item, index) => Object.assign(fields, suggestionProblems(`types.${index}`, item)));
+    }
+    if (Object.keys(fields).length) return invalid(fields);
+    if (!this.tracks.some((t) => t.id === trackId)) return [404, errorBody("not_found", "Track not found.")];
+    if (method === "DELETE") {
+      this.versionTypes.delete(trackId);
+      return [204, null];
+    }
+    const items = types as { slug: string; confidence: number; evidence?: string | null }[];
+    const inactive = Object.fromEntries(items.flatMap((item, index) =>
+      this.activeVersionTypes && !this.activeVersionTypes.has(item.slug) ? [[`types.${index}.slug`, ["not an active version type"]]] : []));
+    if (Object.keys(inactive).length) return invalid(inactive);
+    const mine = new Map(items.map((item) => [item.slug, { slug: item.slug, confidence: item.confidence, evidence: item.evidence || "Suggested by Mock module" }]));
+    if (mine.size) this.versionTypes.set(trackId, [...mine.values()]);
+    else this.versionTypes.delete(trackId);
+    const rows: VersionTypeAssignment[] = [...mine.values()].map((s) => ({
+      slug: s.slug, status: s.confidence >= VERSION_TYPE_AUTO_CONFIRM ? "confirmed" : "suggested", origin: "module", confidence: s.confidence,
+      evidence: s.evidence, sources: [{ origin: "module", confidence: s.confidence, evidence: s.evidence, module_id: "mock" }], module_id: "mock",
+    }));
+    return [200, rows.sort((a, b) => a.status.localeCompare(b.status) || a.slug.localeCompare(b.slug))];
+  }
+
   /** `POST /api/v1/modules/self/automation/events`, checked like Sonara checks it. */
   private fire(body: Record<string, unknown>): [number, unknown] {
     const trigger = body["trigger"];
@@ -669,6 +709,20 @@ export class MockSonara {
     this.fired.push(event);
     return [202, { accepted: true, event_id: event.event_id, listening: true, trigger: `trigger.module.mock.${event.trigger}` }];
   }
+}
+
+/** One of a module's version type suggestions: `{ slug, confidence (0–1), evidence? }`. */
+function suggestionProblems(where: string, item: unknown): Record<string, string[]> {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return { [where]: ["an object with slug and confidence"] };
+  const fields: Record<string, string[]> = {};
+  for (const key of Object.keys(item)) if (!(VERSION_TYPE_FIELDS as readonly string[]).includes(key)) fields[`${where}.${key}`] = ["unknown field"];
+  const { slug, confidence, evidence } = item as Record<string, unknown>;
+  if (typeof slug !== "string" || slug.length < 1 || slug.length > VERSION_TYPE_LIMITS.assignSlug)
+    fields[`${where}.slug`] = [`a version type's slug (at most ${VERSION_TYPE_LIMITS.assignSlug} characters)`];
+  if (typeof confidence !== "number" || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) fields[`${where}.confidence`] = ["a number from 0 to 1"];
+  if (evidence !== undefined && evidence !== null && (typeof evidence !== "string" || evidence.length > VERSION_TYPE_LIMITS.evidence))
+    fields[`${where}.evidence`] = [`at most ${VERSION_TYPE_LIMITS.evidence} characters`];
+  return fields;
 }
 
 /** A multipart form: text fields as strings, files as `{ filename, data }`. */

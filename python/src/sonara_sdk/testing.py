@@ -291,7 +291,9 @@ def _channel(event: dict[str, Any]) -> str:
 
 class MockSonara:
     """A small in-memory Sonara API on localhost: tracks, search, playlists, now playing, library scans, Inbox
-    uploads, module analysis results, and real-time events.
+    uploads, module analysis results and version type suggestions, workflow triggers, and real-time events.
+    ``active_version_types`` limits the slugs a module may suggest (None: any); ``version_types`` keeps what it
+    suggested per track.
 
     :meth:`emit` records an event (``{id, type, version, ts, seq, session_id, payload}``) and sends it to every
     listener of its channel: ``GET /api/v1/events`` (server-sent events, with ``since`` / ``Last-Event-ID``
@@ -318,6 +320,9 @@ class MockSonara:
         self.scans: list[dict[str, Any]] = []
         self.uploads: list[dict[str, Any]] = []  # {filename, batch, complete, data}
         self.analysis: dict[str, dict[str, Any]] = {}  # track id -> values the module stored
+        # Recording versions: the active version types the module may suggest (None: any) and what it suggested
+        self.active_version_types: set[str] | None = None
+        self.version_types: dict[str, list[dict[str, Any]]] = {}  # track id -> [{slug, confidence, evidence}]
         # Sonara Flow: the triggers the module may fire (None: any) and the events it fired, as received
         self.triggers: set[str] | None = None
         self.fired: list[dict[str, Any]] = []
@@ -600,6 +605,8 @@ class MockSonara:
                 return 204, None
             self.analysis[track_id] = dict(body)
             return 200, {"module_id": "mock", "module": "Mock module", "values": dict(body), "conflicts": []}
+        if path.startswith("/tracks/") and path.endswith("/version-types/module") and method in ("PUT", "DELETE"):
+            return self._version_types(method, path.split("/")[2], body)
         if method == "GET" and path.startswith("/tracks/"):
             found = next((t for t in self.tracks if t["id"] == path.split("/")[2]), None)
             return (200, found) if found else _error(404, "not_found", "Track not found.")
@@ -667,6 +674,47 @@ class MockSonara:
         return 202, {"accepted": True, "event_id": event["event_id"], "listening": True,
                      "trigger": f"trigger.module.mock.{trigger}"}  # fmt: skip
 
+    def _version_types(self, method: str, track_id: str, body: Any) -> tuple[int, Any]:
+        """``PUT``/``DELETE /api/v1/tracks/{id}/version-types/module``, checked like Sonara checks them."""
+        from sonara_sdk import versions
+
+        fields: dict[str, list[str]] = {}
+        items: list[Any] = []
+        if method == "PUT":
+            body = body if isinstance(body, dict) else {}
+            fields |= {k: ["unknown field"] for k in body if k not in versions.ASSIGN_FIELDS}
+            if not isinstance(body.get("types"), list):
+                fields["types"] = ["a list of {slug, confidence, evidence?}"]
+            elif len(items := body["types"]) > versions.MAX_ASSIGNED:
+                fields["types"] = [f"at most {versions.MAX_ASSIGNED}"]
+            for n, item in enumerate(items):
+                fields |= _suggestion_problems(f"types.{n}", item)
+        if fields:
+            return 422, {"error": {"code": "validation_error", "message": "Invalid input.",
+                                   "details": {"fields": fields}}}  # fmt: skip
+        if not any(t["id"] == track_id for t in self.tracks):
+            return _error(404, "not_found", "Track not found.")
+        if method == "DELETE":
+            self.version_types.pop(track_id, None)
+            return 204, None
+        active = self.active_version_types
+        inactive = {f"types.{n}.slug": ["not an active version type"] for n, item in enumerate(items)
+                    if active is not None and item["slug"] not in active}  # fmt: skip
+        if inactive:
+            return 422, {"error": {"code": "validation_error", "message": "Invalid input.",
+                                   "details": {"fields": inactive}}}  # fmt: skip
+        mine = {item["slug"]: {"slug": item["slug"], "confidence": float(item["confidence"]),
+                               "evidence": item.get("evidence") or "Suggested by Mock module"} for item in items}  # fmt: skip
+        if mine:
+            self.version_types[track_id] = list(mine.values())
+        else:
+            self.version_types.pop(track_id, None)
+        rows = [{"slug": s["slug"], "status": "confirmed" if s["confidence"] >= versions.AUTO_CONFIRM else "suggested",
+                 "origin": "module", "confidence": s["confidence"], "evidence": s["evidence"],
+                 "sources": [{"origin": "module", "confidence": s["confidence"], "evidence": s["evidence"],
+                              "module_id": "mock"}], "module_id": "mock"} for s in mine.values()]  # fmt: skip
+        return 200, sorted(rows, key=lambda r: (r["status"], r["slug"]))
+
     def _upload(self, form: Any) -> tuple[int, Any]:
         file = form.get("file") if isinstance(form, dict) else None
         if not isinstance(file, tuple) or not file[1]:
@@ -678,6 +726,23 @@ class MockSonara:
         self.uploads.append({"filename": filename, "batch": batch, "complete": complete, "data": data})
         return 201, {"path": f"{batch}/{filename}", "batch": batch, "size_bytes": len(data),
                      "sha256": hashlib.sha256(data).hexdigest(), "readiness": "stable", "complete": complete}  # fmt: skip
+
+
+def _suggestion_problems(where: str, item: Any) -> dict[str, list[str]]:
+    """One of a module's version type suggestions: ``{slug, confidence (0-1), evidence?}``."""
+    from sonara_sdk import versions
+
+    if not isinstance(item, dict):
+        return {where: ["an object with slug and confidence"]}
+    fields = {f"{where}.{k}": ["unknown field"] for k in item if k not in versions.TYPE_FIELDS}
+    slug, confidence, evidence = item.get("slug"), item.get("confidence"), item.get("evidence")
+    if not isinstance(slug, str) or not 1 <= len(slug) <= versions.ASSIGN_SLUG_MAX:
+        fields[f"{where}.slug"] = [f"a version type's slug (at most {versions.ASSIGN_SLUG_MAX} characters)"]
+    if not isinstance(confidence, int | float) or isinstance(confidence, bool) or not 0 <= confidence <= 1:
+        fields[f"{where}.confidence"] = ["a number from 0 to 1"]
+    if evidence is not None and (not isinstance(evidence, str) or len(evidence) > versions.EVIDENCE_MAX):
+        fields[f"{where}.evidence"] = [f"at most {versions.EVIDENCE_MAX} characters"]
+    return fields
 
 
 def _form(content_type: str, raw: bytes) -> dict[str, Any]:

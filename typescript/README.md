@@ -26,7 +26,7 @@ try {
 }
 ```
 
-Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. Helpers for modules: `startScan({ kind })` and `scans()` (`library:scan`), `uploadToInbox(file, filename, { batch, complete })` (`inbox:upload`: the Inbox checks the file and sorts it in like any file in the folder), `storeAnalysis(trackId, values)`, `removeAnalysis(trackId)` and `analysisResults(trackId)` (`analysis:write`: kept per module, never replacing Sonara's own analysis). An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md). Don't put API keys in public web pages. For public pages, use the public profile and widget endpoints.
+Paths are relative to `/api/v1`. Use `get`, `post`, `put`, `patch` and `delete` for endpoints without a helper. Helpers for modules: `startScan({ kind })` and `scans()` (`library:scan`), `uploadToInbox(file, filename, { batch, complete })` (`inbox:upload`: the Inbox checks the file and sorts it in like any file in the folder), `storeAnalysis(trackId, values)`, `removeAnalysis(trackId)` and `analysisResults(trackId)` (`analysis:write`: kept per module, never replacing Sonara's own analysis), `setVersionTypes(trackId, types)` and `clearVersionTypes(trackId)` (`versions:write`, below). An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md). Don't put API keys in public web pages. For public pages, use the public profile and widget endpoints.
 
 ## Events
 
@@ -152,6 +152,27 @@ What the SDK does for you:
 
 `checkManifest()` and `checkStorage()` check the `storage` section like the server. `harness.storage("folder")` calls an adapter as Sonara does (`test`, `list`, `listAll`, `head`, `read`, `write`, `copy`, `delete`, `usage`), and `MemoryStorage` in `sonara-sdk/testing` is an in-memory adapter to test against. See [Storage adapters](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#storage-adapters) for the protocol.
 
+## Version types
+
+A module granted `versions:write` can add its own version types next to Sonara's (cover, nightcore, live…) and suggest version types for tracks. Declare the types in the manifest's `version_types`, and send suggestions with the module's service key:
+
+```ts
+import type { VersionType } from "sonara-sdk";
+
+const musicBox: VersionType = { slug: "music_box", name: "Music box", category: "arrangement", keywords: ["music box", "musicbox"] };
+const manifest = { ...rest, permissions: ["versions:write"], version_types: [musicBox] };
+
+const sonara = module.client(); // after activation
+await sonara.setVersionTypes(trackId, [{ slug: "music_box", confidence: 0.92, evidence: "Music box timbre" }]);
+await sonara.clearVersionTypes(trackId); // withdraw everything the module said about the track
+```
+
+- **Types.** Up to 20, each with a `slug` (2–32 lower-case letters, digits and `_`, starting with a letter), a `name` (up to 60 characters), an optional `description`, a `category` (`edit`, `performance`, `arrangement`, `derivative`, `release` or `other`, the default), `same_performance` and up to 20 `keywords`. Keywords are plain words or phrases (letters, digits, spaces and `' & + . -`, up to 60 characters) that detection finds as whole words in a title's decorations, never patterns. A slug Sonara already has isn't taken over: the module's type is skipped and the module log says so.
+- **Active or not.** The types exist while the module is enabled, granted `versions:write` and declaring them. Switched off, the permission revoked, a type no longer declared, or the module removed without its data: the type stays with its assignments but is inactive (not offered, browsed, detected or assignable).
+- **Suggestions.** `setVersionTypes()` sends up to 10 active types (the module's own or Sonara's), each with a confidence from 0 to 1, and replaces what the module said about the track before. Each one is kept as the module's source on the assignment: confirmed from Sonara's `type_auto_confirm` setting (0.8 by default), a suggestion below it. A person's decision always wins. `versions:write` is a module-only scope, so personal API keys can't use it.
+
+`checkManifest()` and `checkVersionTypes()` check `version_types` like the server. `MockSonara` answers the suggestions endpoint: `activeVersionTypes` limits the slugs it accepts, and `versionTypes` keeps what the module said about each track. The versions events modules can subscribe to are `track.alternative_imported`, `track.original_discovered`, `track.alternative_version_discovered`, `track.relationship_established` and `track.relationship_review_requested`.
+
 ## Slots and seek bar markers
 
 A slot item puts content in one of the web app's places: Home, an album, artist or playlist page, track details, Now Playing, the player bar. Sonara asks for it with the place's context as a query parameter, which arrives in `request.query`:
@@ -225,7 +246,7 @@ sonara.dropConnections();                              // test reconnecting (sin
 await sonara.stop();
 ```
 
-`SonaraHarness.create()` shares a secret with the module first (its own when it has one), then activates it with a signed request. `MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`) and analysis results (`sonara.analysis`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
+`SonaraHarness.create()` shares a secret with the module first (its own when it has one), then activates it with a signed request. `MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`), analysis results (`sonara.analysis`) and version type suggestions (`sonara.versionTypes`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
 
 ## Development
 

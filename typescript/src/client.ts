@@ -90,6 +90,25 @@ export interface AnalysisValues {
   extra?: Record<string, string | number | boolean>;
 }
 
+/** A module's word on one of a track's version types (`versions:write`): an active type's slug, 0–1. */
+export interface VersionTypeSuggestion {
+  slug: string;
+  confidence: number;
+  /** Up to 300 characters; Sonara says "Suggested by <module>" without it. */
+  evidence?: string | null;
+}
+
+/** One of a track's version types, with every source that agreed (best first). */
+export interface VersionTypeAssignment {
+  slug: string;
+  status: "confirmed" | "suggested" | "rejected";
+  origin: string;
+  confidence: number;
+  evidence: string | null;
+  sources: { origin: string; confidence: number; evidence?: string | null; module_id?: string | null }[];
+  module_id: string | null;
+}
+
 export function apiRoot(baseUrl: string): string {
   const root = baseUrl.replace(/\/+$/, "");
   return root.endsWith("/api/v1") ? root : `${root}/api/v1`;
@@ -224,7 +243,7 @@ export class SonaraClient {
     return this.post("integrations/import", { url, name: name ?? null });
   }
 
-  // --- for modules: scans, files for the Inbox, analysis results ---------------------------------------------
+  // --- for modules: scans, files for the Inbox, analysis results, version types ------------------------------
   /** Start a library scan (`library:scan` scope; modules: the `library:scan` permission). */
   startScan(options: { rootId?: string | null; kind?: "incremental" | "full" } = {}): Promise<Scan> {
     return this.post("library/scan", { root_id: options.rootId ?? null, kind: options.kind ?? "incremental" });
@@ -276,5 +295,20 @@ export class SonaraClient {
   /** Every module's analysis result for a track (`library:read`). */
   async analysisResults(trackId: string): Promise<(Record<string, unknown> & { module_id: string; values: AnalysisValues })[]> {
     return (await this.get<{ items: (Record<string, unknown> & { module_id: string; values: AnalysisValues })[] }>(`tracks/${encodeURIComponent(trackId)}/analysis/modules`)).items;
+  }
+
+  /**
+   * Suggest version types for a track (`versions:write`, modules only): up to 10, each an active type (the module's
+   * own or Sonara's). It replaces what this module said about the track before; each is kept as the module's source
+   * on the assignment, confirmed from Sonara's `type_auto_confirm` setting (0.8 by default) and a suggestion below it.
+   * A person's decision is never changed. Answers the track's assignments.
+   */
+  setVersionTypes(trackId: string, types: VersionTypeSuggestion[]): Promise<VersionTypeAssignment[]> {
+    return this.put(`tracks/${encodeURIComponent(trackId)}/version-types/module`, { types });
+  }
+
+  /** Withdraw everything this module said about a track's version types (`versions:write`). */
+  async clearVersionTypes(trackId: string): Promise<void> {
+    await this.delete(`tracks/${encodeURIComponent(trackId)}/version-types/module`);
   }
 }

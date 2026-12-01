@@ -127,3 +127,30 @@ def test_storage_section() -> None:
     assert list(section["object_fields"]) == list(storage.OBJECT_FIELDS)
     assert section["errors"] == storage.ERRORS
     assert section["max_json_response_bytes"] == storage.MAX_JSON_RESPONSE
+
+
+def test_version_types_section() -> None:
+    from sonara_sdk import versions
+    from sonara_sdk.manifest import MODULE_ONLY_SCOPES
+
+    section = PROTOCOL["version_types"]
+    assert section["needs"] == versions.PERMISSION and versions.PERMISSION in PROTOCOL["permissions"]
+    assert PROTOCOL["permissions"][versions.PERMISSION]["scopes"] == [versions.PERMISSION]
+    assert versions.PERMISSION in MODULE_ONLY_SCOPES
+    assert list(section["keys"]) == list(versions.KEYS)
+    assert versions.SLUG.pattern == section["slug_pattern"]
+    assert list(section["categories"]) == list(versions.CATEGORIES)
+    assert (section["max_types"], section["max_keywords"]) == (versions.MAX_TYPES, versions.MAX_KEYWORDS)
+    assert "never patterns" in section["keywords"] and f"up to {versions.KEYWORD_MAX} characters" in section["keywords"]
+    assert list(section["inactive_when"]) == list(versions.INACTIVE_WHEN)
+    assign = section["assign"]
+    assert (assign["path"], list(assign["methods"]), assign["scope"]) == (
+        versions.ASSIGN_PATH, list(versions.ASSIGN_METHODS), versions.PERMISSION)  # fmt: skip
+    assert list(assign["fields"]) == list(versions.ASSIGN_FIELDS)
+    assert list(assign["type_fields"]) == list(versions.TYPE_FIELDS)
+    assert (assign["max_types"], assign["origin"]) == (versions.MAX_ASSIGNED, "module")
+    assert str(versions.AUTO_CONFIRM) in assign["confirmed_from"]
+    new = ["track.alternative_imported", "track.original_discovered", "track.alternative_version_discovered",
+           "track.relationship_established", "track.relationship_review_requested"]  # fmt: skip
+    assert {e: PROTOCOL["events"][e]["needs"] for e in new} == dict.fromkeys(new, "library:read")
+    assert PROTOCOL["events"]["track.alternative_version_discovered"]["scope"] == "user"

@@ -42,7 +42,7 @@ python scripts/sync_protocol.py          # downloads the current file from Open-
 
 Then run the tests. Anything that fails is what the SDKs need to catch up on.
 
-SDK 1.1 speaks the storage adapter calls of Sonara Storage (Sonara Phase 31): a module serves `storage.providers` from its manifest, and Sonara keeps media on it. Older Sonara servers refuse manifests with a `storage` section.
+SDK 1.1 speaks the storage adapter calls of Sonara Storage (Sonara Phase 31): a module serves `storage.providers` from its manifest, and Sonara keeps media on it. Older Sonara servers refuse manifests with a `storage` section. It also knows Sonara's recording versions (Sonara Phase 33, Sonara 1.5.0): the `versions:write` permission, the manifest's `version_types` and suggesting version types for tracks, which servers before 1.5.0 refuse.
 
 ## Development
 

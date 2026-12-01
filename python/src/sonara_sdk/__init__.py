@@ -1,7 +1,7 @@
 """Sonara SDK for Python.
 
 * :class:`SonaraClient` — the REST API with an API key (or a module's service key), with typed errors; helpers for
-  library scans, files for the Inbox and analysis results too.
+  library scans, files for the Inbox, analysis results and version type suggestions too.
 * :func:`events` — server-sent events (``/api/v1/events``) as an iterator, resuming with ``since``.
 * :func:`socket_events` and :class:`SonaraSocket` — the real-time WebSocket (``/api/v1/ws``), standard library only.
 * :class:`Module` — everything a module service needs: request signature checks (activation included), hooks,
@@ -11,6 +11,8 @@
   (:meth:`Module.automation_action`, :meth:`Module.automation_trigger`, :meth:`Module.fire`).
 * :mod:`sonara_sdk.storage` — storage adapters: Sonara keeps media on a module's storage service
   (:meth:`Module.storage_provider`; signed calls, ranged reads, verified uploads).
+* :mod:`sonara_sdk.versions` — recording versions: the manifest's ``version_types`` and suggesting version types for
+  tracks (:meth:`SonaraClient.set_version_types`; ``versions:write``).
 * :mod:`sonara_sdk.ui` — the declarative interface blocks.
 * :mod:`sonara_sdk.manifest` — building and checking manifests.
 * :mod:`sonara_sdk.testing` — a mock Sonara server (REST, server-sent events, WebSocket) and helpers to call a module

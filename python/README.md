@@ -36,6 +36,7 @@ sonara.start_scan(kind="incremental")  # library:scan
 sonara.upload_to_inbox("Album/01 Song.flac", batch="Album")  # inbox:upload: the Inbox sorts it in
 sonara.store_analysis(track_id, {"bpm": 121.5, "key": "A", "mode": "minor", "labels": ["ambient"]})  # analysis:write
 sonara.analysis_results(track_id)  # every module's result, with conflicts
+sonara.set_version_types(track_id, [{"slug": "cover", "confidence": 0.9}])  # versions:write
 ```
 
 Inbox uploads replace mounting the inbox folder into a module: Sonara checks the file (an audio type the Inbox imports, at most 2 GB) and processes it like any file in the folder. Analysis results are kept per module and never replace Sonara's own analysis. An API key can only reach what its scopes allow; see [docs/DEVELOPERS.md](https://github.com/Open-Sonara/Sonara-Docs/blob/main/DEVELOPERS.md).
@@ -198,6 +199,25 @@ What the SDK does for you:
 
 `Manifest.check()` checks the `storage` section like the server: provider keys, names, `config_schema`, capabilities (every adapter needs `list`, `head` and `read`) and `max_object_mb`. `SonaraHarness.storage("folder")` calls an adapter as Sonara does (`test`, `list`, `list_all`, `head`, `read`, `write`, `copy`, `delete`, `usage`), and `sonara_sdk.testing.MemoryStorage` is an in-memory adapter to test against. See [Storage adapters](https://github.com/Open-Sonara/Sonara-Docs/blob/main/MODULES.md#storage-adapters) for the protocol.
 
+## Version types
+
+A module granted `versions:write` can add its own version types next to Sonara's (cover, nightcore, live…) and suggest version types for tracks. Declare the types in the manifest's `version_types`, and send suggestions with the module's service key:
+
+```python
+music_box = {"slug": "music_box", "name": "Music box", "category": "arrangement", "keywords": ["music box", "musicbox"]}
+MANIFEST.update(permissions=["versions:write"], version_types=[music_box])
+
+sonara = module.client()  # after activation
+sonara.set_version_types(track_id, [{"slug": "music_box", "confidence": 0.92, "evidence": "Music box timbre"}])
+sonara.clear_version_types(track_id)  # withdraw everything the module said about the track
+```
+
+- **Types.** Up to 20, each with a `slug` (2–32 lower-case letters, digits and `_`, starting with a letter), a `name` (up to 60 characters), an optional `description`, a `category` (`edit`, `performance`, `arrangement`, `derivative`, `release` or `other`, the default), `same_performance` and up to 20 `keywords`. Keywords are plain words or phrases (letters, digits, spaces and `' & + . -`, up to 60 characters) that detection finds as whole words in a title's decorations, never patterns. A slug Sonara already has isn't taken over: the module's type is skipped and the module log says so.
+- **Active or not.** The types exist while the module is enabled, granted `versions:write` and declaring them. Switched off, the permission revoked, a type no longer declared, or the module removed without its data: the type stays with its assignments but is inactive (not offered, browsed, detected or assignable).
+- **Suggestions.** `set_version_types()` sends up to 10 active types (the module's own or Sonara's), each with a confidence from 0 to 1, and replaces what the module said about the track before. Each one is kept as the module's source on the assignment: confirmed from Sonara's `type_auto_confirm` setting (0.8 by default), a suggestion below it. A person's decision always wins. `versions:write` is a module-only scope, so personal API keys can't use it.
+
+`Manifest.check()` checks `version_types` like the server. `MockSonara` answers the suggestions endpoint: `active_version_types` limits the slugs it accepts, and `version_types` keeps what the module said about each track. The versions events modules can subscribe to are `track.alternative_imported`, `track.original_discovered`, `track.alternative_version_discovered`, `track.relationship_established` and `track.relationship_review_requested`.
+
 ## Slots and seek bar markers
 
 A slot item puts content in one of the web app's places: Home, an album, artist or playlist page, track details, Now Playing, the player bar. Sonara asks for it with the place's context as a query parameter, which arrives in `request.query`:
@@ -252,7 +272,7 @@ with MockSonara() as sonara:  # a real HTTP server on localhost
     sonara.drop_connections()  # test reconnecting (since replays what was missed)
 ```
 
-`MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`) and analysis results (`sonara.analysis`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
+`MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`), analysis results (`sonara.analysis`) and version type suggestions (`sonara.version_types`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
 
 ## Publishing in a module directory
 

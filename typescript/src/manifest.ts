@@ -1,5 +1,6 @@
 import { checkAutomation, type Automation } from "./automation.js";
 import { checkStorage, type Storage } from "./storage.js";
+import { checkVersionTypes, type VersionType } from "./versions.js";
 
 /**
  * Module manifest types and an offline check. The server validates strictly; `POST /api/v1/modules/validate`
@@ -10,11 +11,11 @@ export const PERMISSIONS = [
   "library:read", "library:write", "playback:read", "playback:write", "playlists:read", "playlists:write",
   "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
   "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload", "analysis:write",
-  "notifications:read", "automation:triggers", "automation:actions", "storage:adapter",
+  "notifications:read", "automation:triggers", "automation:actions", "storage:adapter", "versions:write",
 ] as const;
 
 /** Scopes only a module's service key gets (personal API keys can't use the endpoints behind them). */
-export const MODULE_ONLY_SCOPES = ["analysis:write", "automation:events"] as const;
+export const MODULE_ONLY_SCOPES = ["analysis:write", "automation:events", "versions:write"] as const;
 
 export const EVENTS = [
   "track.discovered", "track.imported", "track.identification_requested", "track.metadata_updated",
@@ -33,6 +34,9 @@ export const EVENTS = [
   // Sonara Storage (Phase 31)
   "storage.quota_exceeded", "storage.provider_unavailable", "storage.provider_recovered", "storage.cache_threshold_reached",
   "storage.replication_completed", "storage.migration_completed", "storage.integrity_failed",
+  // Recording versions (Phase 33)
+  "track.alternative_imported", "track.original_discovered", "track.alternative_version_discovered",
+  "track.relationship_established", "track.relationship_review_requested",
 ] as const;
 
 export const CAPABILITIES = [
@@ -221,6 +225,8 @@ export interface Manifest {
   automation?: Automation;
   /** Storage adapters Sonara can keep media in (`module.storageManifest()`; needs `storage:adapter`). */
   storage?: Storage;
+  /** Recording versions: version types the module adds (up to 20; needs `versions:write`). */
+  version_types?: VersionType[];
 }
 
 const ID = /^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/;
@@ -292,7 +298,8 @@ export function checkManifest(manifest: Manifest): string[] {
   if (manifest.events?.length && !permissions.includes("events:subscribe"))
     problems.push("events need the events:subscribe permission");
   return [...problems, ...configProblems(manifest.config_schema), ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets),
-    ...checkAutomation(manifest.automation, permissions), ...checkStorage(manifest.storage, permissions, manifest.capabilities ?? [], manifest.runtime)];
+    ...checkAutomation(manifest.automation, permissions), ...checkStorage(manifest.storage, permissions, manifest.capabilities ?? [], manifest.runtime),
+    ...checkVersionTypes(manifest.version_types, permissions, manifest.runtime)];
 }
 
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);

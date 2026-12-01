@@ -10,6 +10,8 @@
  *   `fire`).
  * - Storage adapters: the errors (`ObjectNotFound`, `AccessDenied`, `ProviderUnavailable`…), types, `checkStorage`
  *   and `storageRequestHeader`; modules register adapters with `sonara-sdk/module` (`storageProvider`).
+ * - Recording versions: `checkVersionTypes`, the `VersionType` type and the rules of the manifest's `version_types`;
+ *   modules suggest version types for tracks with `SonaraClient.setVersionTypes()` (`versions:write`).
  * - `sonara-sdk/module`: everything a module service needs (Node): signatures, hooks, health, UI pages, slots,
  *   markers, actions, provider and recognition operations, storage adapters, component files, and an HTTP server.
  * - `sonara-sdk/component`: the bridge between a custom component and Sonara (browser, inside the component's frame).
@@ -19,7 +21,9 @@
  */
 
 export { SonaraAPIError, SonaraClient, apiRoot, query } from "./client.js";
-export type { AnalysisValues, ClientOptions, InboxUpload, Json, Page, Params, Scan, Track } from "./client.js";
+export type {
+  AnalysisValues, ClientOptions, InboxUpload, Json, Page, Params, Scan, Track, VersionTypeAssignment, VersionTypeSuggestion,
+} from "./client.js";
 export { EventParser, events } from "./events.js";
 export type { EventOptions, SonaraEvent } from "./events.js";
 export {
@@ -54,6 +58,13 @@ export type {
   ListPage, Storage, StorageBytes, StorageCapability, StorageErrorCode, StorageObject, StorageProvider, StorageProviderSpec,
   StorageTestResult, StorageUsage,
 } from "./storage.js";
+
+export {
+  VERSIONS_PERMISSION, VERSION_KEYWORD, VERSION_TYPES_FIELDS, VERSION_TYPES_METHODS, VERSION_TYPES_PATH, VERSION_TYPE_AUTO_CONFIRM,
+  VERSION_TYPE_CATEGORIES, VERSION_TYPE_FIELDS, VERSION_TYPE_INACTIVE_WHEN, VERSION_TYPE_KEYS, VERSION_TYPE_LIMITS, VERSION_TYPE_SLUG,
+  checkVersionTypes, cleanKeywords,
+} from "./versions.js";
+export type { VersionType, VersionTypeCategory } from "./versions.js";
 
 export const VERSION = "1.1.0";
 export const API_VERSION = "1";

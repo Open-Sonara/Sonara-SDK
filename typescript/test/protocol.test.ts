@@ -118,3 +118,29 @@ test("the storage section matches the protocol description", async () => {
   assert.deepEqual(storage.STORAGE_ERRORS, section.errors);
   assert.equal(storage.STORAGE_MAX_JSON_RESPONSE, section.max_json_response_bytes);
 });
+
+test("the version_types section matches the protocol description", async () => {
+  const versions = await import("../src/versions.js");
+  const { MODULE_ONLY_SCOPES } = await import("../src/manifest.js");
+  const section = protocol.version_types;
+  assert.equal(section.needs, versions.VERSIONS_PERMISSION);
+  assert.deepEqual(protocol.permissions[versions.VERSIONS_PERMISSION].scopes, [versions.VERSIONS_PERMISSION]);
+  assert.ok((MODULE_ONLY_SCOPES as readonly string[]).includes(versions.VERSIONS_PERMISSION));
+  assert.deepEqual([...versions.VERSION_TYPE_KEYS], section.keys);
+  assert.equal(versions.VERSION_TYPE_SLUG.source, section.slug_pattern);
+  assert.deepEqual([...versions.VERSION_TYPE_CATEGORIES], section.categories);
+  const limits = versions.VERSION_TYPE_LIMITS;
+  assert.deepEqual([limits.types, limits.keywords, limits.assign], [section.max_types, section.max_keywords, section.assign.max_types]);
+  assert.match(section.keywords, /never patterns/);
+  assert.ok(section.keywords.includes(`up to ${limits.keyword} characters`));
+  assert.deepEqual([...versions.VERSION_TYPE_INACTIVE_WHEN], section.inactive_when);
+  const assign = section.assign;
+  assert.deepEqual([assign.path, assign.methods, assign.scope, assign.origin],
+    [versions.VERSION_TYPES_PATH, [...versions.VERSION_TYPES_METHODS], versions.VERSIONS_PERMISSION, "module"]);
+  assert.deepEqual([[...versions.VERSION_TYPES_FIELDS], [...versions.VERSION_TYPE_FIELDS]], [assign.fields, assign.type_fields]);
+  assert.ok(assign.confirmed_from.includes(String(versions.VERSION_TYPE_AUTO_CONFIRM)));
+  const added = ["track.alternative_imported", "track.original_discovered", "track.alternative_version_discovered",
+    "track.relationship_established", "track.relationship_review_requested"];
+  assert.deepEqual(added.map((e) => protocol.events[e].needs), added.map(() => "library:read"));
+  assert.equal(protocol.events["track.alternative_version_discovered"].scope, "user");
+});
