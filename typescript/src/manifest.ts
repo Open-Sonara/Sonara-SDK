@@ -37,6 +37,10 @@ export const EVENTS = [
   // Recording versions (Phase 33)
   "track.alternative_imported", "track.original_discovered", "track.alternative_version_discovered",
   "track.relationship_established", "track.relationship_review_requested",
+  // Bandwidth and cost protection (Phase 34)
+  "storage.bandwidth_threshold_reached", "storage.request_threshold_reached", "storage.budget_threshold_reached",
+  "storage.cache_hit_rate_low", "storage.billing_period_reset", "storage.abnormal_usage_detected",
+  "storage.user_quota_exhausted", "storage.variant_generated",
 ] as const;
 
 export const CAPABILITIES = [
