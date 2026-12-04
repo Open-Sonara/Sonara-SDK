@@ -41,6 +41,12 @@ export const EVENTS = [
   "storage.bandwidth_threshold_reached", "storage.request_threshold_reached", "storage.budget_threshold_reached",
   "storage.cache_hit_rate_low", "storage.billing_period_reset", "storage.abnormal_usage_detected",
   "storage.user_quota_exhausted", "storage.variant_generated",
+  // Sonara Collections (Phase 35)
+  "collection.created", "collection.updated", "collection.completed", "collection.incomplete", "collection.archived",
+  "collection.threshold_reached", "collection.quota_reached", "collection.requirement_discovered",
+  "collection.requirement_satisfied", "collection.requirement_unavailable", "collection.review_required",
+  "artist.monitoring_enabled", "artist.monitoring_disabled", "artist.discography_updated", "release.discovered",
+  "release.edition_discovered", "album.completed", "album.incomplete", "album.liked", "artist.liked",
 ] as const;
 
 export const CAPABILITIES = [
@@ -260,6 +266,8 @@ export const CONFIG_LIMITS = { title: 80, description: 300, enum: 50, pattern: 2
 export const PROVIDER_OPERATIONS = [
   "search_tracks", "search_albums", "search_artists", "get_track", "get_album", "get_artist", "get_playlist",
   "get_recommendations", "get_preview", "get_tracklist", "get_music_videos",
+  // Sonara Collections (Phase 35): catalog work
+  "get_artist_discography", "get_release_group", "get_release", "get_upcoming_releases",
 ] as const;
 /**
  * `get_music_videos` (provider capability `music_videos`): body `{ track: { title, artists, album, duration_ms, isrc,
