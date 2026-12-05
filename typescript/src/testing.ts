@@ -37,7 +37,7 @@ import { FrameReader, MessageAssembler, OPCODES, acceptKey, encodeFrame } from "
 import { VERSION_TYPES_FIELDS, VERSION_TYPE_AUTO_CONFIRM, VERSION_TYPE_FIELDS, VERSION_TYPE_LIMITS } from "./versions.js";
 
 /** The event channels Sonara has (the part of an event type before the first dot). */
-export const CHANNELS = ["playback", "library", "playlist", "download", "workspace", "collection"] as const;
+export const CHANNELS = ["playback", "library", "playlist", "download", "workspace", "collection", "quality"] as const;
 /** Like Sonara: the last 200 events can be replayed. */
 export const REPLAY = 200;
 

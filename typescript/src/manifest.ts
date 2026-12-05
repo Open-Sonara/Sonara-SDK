@@ -47,6 +47,12 @@ export const EVENTS = [
   "collection.requirement_satisfied", "collection.requirement_unavailable", "collection.review_required",
   "artist.monitoring_enabled", "artist.monitoring_disabled", "artist.discography_updated", "release.discovered",
   "release.edition_discovered", "album.completed", "album.incomplete", "album.liked", "artist.liked",
+  // Sonara Quality (Phase 36)
+  "quality.analysis_completed", "quality.analysis_failed", "quality.integrity_failed", "quality.suspected_transcode",
+  "quality.profile_violation", "quality.target_achieved", "quality.fallback_accepted", "quality.fallback_available",
+  "quality.upgrade_available", "quality.approval_required", "quality.upgrade_started", "quality.upgrade_completed",
+  "quality.upgrade_failed", "quality.preferred_changed", "quality.backup_created", "quality.backup_failed",
+  "quality.backup_expiring", "quality.backup_expired", "quality.backup_quota_reached", "quality.rollback_completed",
 ] as const;
 
 export const CAPABILITIES = [
