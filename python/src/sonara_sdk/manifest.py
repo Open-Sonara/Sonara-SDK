@@ -148,8 +148,8 @@ PROVIDER_CAPABILITIES = ("track_search", "album_search", "artist_search", "playl
 # POST /sonara/v1/provider/watch_check with {type, filters, since, cursor} for due targets, within Watch's request
 # budget, and expects {items: [{id, kind, title, artist?, release_title?, release_date?, published_at?,
 # musicbrainz_artist_id?, musicbrainz_release_group_id?, isrc?, url?, confidence?}], cursor?} (at most 25 items).
-# Requests carry the target's settings only, never who watches it; titles are kept as plain text and url (https) is
-# shown as the item's source, never fetched or followed. Targets are monitoring targets of kind "module" with
+# Requests carry the target's settings only, never who watches it; titles are kept as plain text and url, when given,
+# must be https: Sonara neither keeps nor shows it (never fetched or followed). Targets are monitoring targets of kind "module" with
 # module_type "<module id>:<key>".
 WATCH_TARGETS_PERMISSION, WATCH_TARGETS_CAPABILITY = "watch:targets", "watch_targets"
 WATCH_TARGET_KEY = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
