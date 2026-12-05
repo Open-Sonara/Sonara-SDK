@@ -154,3 +154,79 @@ def test_version_types_section() -> None:
            "track.relationship_established", "track.relationship_review_requested"]  # fmt: skip
     assert {e: PROTOCOL["events"][e]["needs"] for e in new} == dict.fromkeys(new, "library:read")
     assert PROTOCOL["events"]["track.alternative_version_discovered"]["scope"] == "user"
+
+
+def test_watch_targets_section() -> None:
+    from sonara_sdk import manifest as m
+
+    section = PROTOCOL["watch_targets"]
+    assert (section["needs"], section["capability"]) == (m.WATCH_TARGETS_PERMISSION, m.WATCH_TARGETS_CAPABILITY)
+    assert m.WATCH_TARGETS_PERMISSION in PROTOCOL["permissions"]
+    assert PROTOCOL["permissions"][m.WATCH_TARGETS_PERMISSION]["scopes"] == []
+    assert list(PROTOCOL["provider_capabilities"]) == list(m.PROVIDER_CAPABILITIES)
+    assert section["operation"] == "watch_check" and section["operation"] in m.PROVIDER_OPERATIONS
+    assert list(section["keys"]) == list(m.WATCH_TARGET_KEYS)
+    assert m.WATCH_TARGET_KEY.pattern == section["key_pattern"]
+    assert list(section["field_types"]) == list(m.CONFIG_FIELD_TYPES)
+    assert (section["max_types"], section["max_fields"], section["max_items"]) == (
+        m.MAX_WATCH_TARGETS, m.MAX_WATCH_TARGET_FIELDS, m.MAX_WATCH_ITEMS)  # fmt: skip
+    interval = section["interval_minutes"]
+    assert (interval["minimum"], interval["maximum"], interval["default"]) == m.WATCH_INTERVAL_MINUTES
+    assert list(section["request_fields"]) == list(m.WATCH_REQUEST_FIELDS)
+    assert list(section["response_fields"]) == list(m.WATCH_RESPONSE_FIELDS)
+    assert list(section["item_fields"]) == list(m.WATCH_ITEM_FIELDS)
+    assert list(section["item_kinds"]) == list(m.WATCH_ITEM_KINDS)
+    assert section["target_kind"] == "module" and "never who watches it" in section["privacy"]
+    system = ["watch.release_date_changed", "watch.release_delayed", "watch.release_cancelled",
+              "watch.release_available", "watch.catalog_changed", "watch.collaboration_discovered",
+              "watch.music_video_discovered", "watch.monitoring_failed", "watch.quota_reached"]  # fmt: skip
+    user = ["watch.monitoring_paused", "watch.monitoring_resumed", "watch.release_approaching", "watch.release_due",
+            "watch.discovery_matched", "watch.playlist_changed"]  # fmt: skip
+    assert {e: (PROTOCOL["events"][e]["scope"], PROTOCOL["events"][e]["needs"]) for e in system + user} == {
+        **dict.fromkeys(system, ("system", "library:read")),
+        **dict.fromkeys(user, ("user", "library:read")),
+    }
+    assert PROTOCOL["realtime"]["channels"]["watch"] == "library:read"
+
+
+def test_watch_targets_checked_offline() -> None:
+    from sonara_sdk.manifest import Manifest
+
+    base = {"id": "community.example.labels", "name": "Labels", "version": "1.0.0",
+            "entrypoint": "http://labels:8080", "permissions": ["watch:targets"],
+            "provider": {"name": "Labels", "capabilities": ["watch_targets"]}}  # fmt: skip
+    good = {
+        "key": "label_feed",
+        "label": "Label newsletter",
+        "description": "New releases of a label",
+        "fields": {"label": {"type": "string", "title": "Label", "required": True}},
+        "min_interval_minutes": 720,
+    }
+    assert Manifest.from_dict({**base, "watch_targets": [good]}).check() == []
+    assert Manifest.from_dict(base).check() == [
+        "permissions: watch:targets needs watch_targets",
+        "provider.capabilities: watch_targets needs watch_targets",
+    ]
+    problems = Manifest.from_dict(
+        {
+            **base,
+            "permissions": [],
+            "provider": {"name": "x", "capabilities": []},
+            "watch_targets": [
+                good,
+                {
+                    **good,
+                    "fields": {"token": {"type": "string", "title": "Token", "secret": True}},
+                    "min_interval_minutes": 5,
+                },
+            ],
+        }
+    ).check()
+    assert "watch_targets need the watch:targets permission" in problems
+    assert "watch_targets need a provider with the watch_targets capability" in problems
+    assert "watch_targets: a key is used twice" in problems
+    assert any("never secret" in p for p in problems)
+    assert "watch_targets[1].min_interval_minutes: 60-10080" in problems
+    bad_key = Manifest.from_dict({**base, "watch_targets": [{"key": "Label", "label": "", "extra": 1}]}).check()
+    assert {"watch_targets[0]: unknown field extra", "watch_targets[0].label: 1-60 characters"} <= set(bad_key)
+    assert any(p.startswith("watch_targets[0].key") for p in bad_key)

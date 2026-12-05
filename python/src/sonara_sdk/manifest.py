@@ -1,7 +1,8 @@
 """Building and checking module manifests before registering them with Sonara.
 
 The server validates manifests strictly (``POST /api/v1/modules/validate`` gives the full report); :meth:`check`
-catches the common mistakes offline, the ``automation``, ``storage`` and ``version_types`` sections included.
+catches the common mistakes offline, the ``automation``, ``storage``, ``version_types`` and ``watch_targets`` sections
+included.
 :func:`assets_from_folder` builds the ``assets`` section for custom components from a local folder.
 """
 
@@ -20,7 +21,7 @@ PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
                "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload",
                "analysis:write", "notifications:read", "automation:triggers", "automation:actions",
-               "storage:adapter", "versions:write"}  # fmt: skip
+               "storage:adapter", "versions:write", "watch:targets"}  # fmt: skip
 # Scopes only a module's service key gets (personal API keys can't use the endpoints behind them).
 MODULE_ONLY_SCOPES = ("analysis:write", "automation:events", "versions:write")
 CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
@@ -70,7 +71,12 @@ EVENTS = {"track.discovered", "track.imported", "track.identification_requested"
           "quality.fallback_accepted", "quality.fallback_available", "quality.upgrade_available",
           "quality.approval_required", "quality.upgrade_started", "quality.upgrade_completed", "quality.upgrade_failed",
           "quality.preferred_changed", "quality.backup_created", "quality.backup_failed", "quality.backup_expiring",
-          "quality.backup_expired", "quality.backup_quota_reached", "quality.rollback_completed"}  # fmt: skip
+          "quality.backup_expired", "quality.backup_quota_reached", "quality.rollback_completed",
+          # Sonara Watch (Phase 37): the shared catalog (system) and one person's monitoring (user)
+          "watch.release_date_changed", "watch.release_delayed", "watch.release_cancelled", "watch.release_available",
+          "watch.catalog_changed", "watch.collaboration_discovered", "watch.music_video_discovered",
+          "watch.monitoring_failed", "watch.quota_reached", "watch.monitoring_paused", "watch.monitoring_resumed",
+          "watch.release_approaching", "watch.release_due", "watch.discovery_matched", "watch.playlist_changed"}  # fmt: skip
 # static: no service at all, only interface items, custom components and their files.
 RUNTIMES = ("container", "remote", "static")
 # The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.
@@ -127,7 +133,34 @@ CONFIG_MAX_LENGTH = (1, 10_000)
 PROVIDER_OPERATIONS = ("search_tracks", "search_albums", "search_artists", "get_track", "get_album", "get_artist",
                        "get_playlist", "get_recommendations", "get_preview", "get_tracklist", "get_music_videos",
                        # Sonara Collections (Phase 35): catalog work
-                       "get_artist_discography", "get_release_group", "get_release", "get_upcoming_releases")  # fmt: skip
+                       "get_artist_discography", "get_release_group", "get_release", "get_upcoming_releases",
+                       # Sonara Watch (Phase 37): the module's own monitoring target types
+                       "watch_check")  # fmt: skip
+# Provider capabilities (the manifest's provider.capabilities), Sonara Collections' and Sonara Watch's included. A
+# listing is never availability for download, and never permission to acquire.
+PROVIDER_CAPABILITIES = ("track_search", "album_search", "artist_search", "playlist_import", "catalog_metadata",
+                         "artwork", "music_videos", "audio_previews", "recommendations", "tracklists",
+                         "artist_discography", "release_groups", "release_tracklists", "upcoming_releases",
+                         "catalog_changes", "release_availability", "regional_availability", "event_notifications",
+                         "label_releases", "catalog_search", "watch_targets")  # fmt: skip
+# Sonara Watch (Phase 37): the manifest's "watch_targets", kinds of monitoring targets the module checks. Needs the
+# watch:targets permission and a provider with the watch_targets capability; never on static modules. Sonara calls
+# POST /sonara/v1/provider/watch_check with {type, filters, since, cursor} for due targets, within Watch's request
+# budget, and expects {items: [{id, kind, title, artist?, release_title?, release_date?, published_at?,
+# musicbrainz_artist_id?, musicbrainz_release_group_id?, isrc?, url?, confidence?}], cursor?} (at most 25 items).
+# Requests carry the target's settings only, never who watches it; titles are kept as plain text and url (https) is
+# shown as the item's source, never fetched or followed. Targets are monitoring targets of kind "module" with
+# module_type "<module id>:<key>".
+WATCH_TARGETS_PERMISSION, WATCH_TARGETS_CAPABILITY = "watch:targets", "watch_targets"
+WATCH_TARGET_KEY = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+WATCH_TARGET_KEYS = ("key", "label", "description", "fields", "min_interval_minutes")
+WATCH_ITEM_KINDS = ("release", "recording", "video", "announcement", "event")
+WATCH_ITEM_FIELDS = ("id", "kind", "title", "artist", "release_title", "release_date", "published_at",
+                     "musicbrainz_artist_id", "musicbrainz_release_group_id", "isrc", "url", "confidence")  # fmt: skip
+WATCH_REQUEST_FIELDS, WATCH_RESPONSE_FIELDS = ("type", "filters", "since", "cursor"), ("items", "cursor")
+MAX_WATCH_TARGETS, MAX_WATCH_TARGET_FIELDS, MAX_WATCH_ITEMS = 10, 10, 25
+WATCH_LABEL_MAX, WATCH_DESCRIPTION_MAX = 60, 300
+WATCH_INTERVAL_MINUTES = (60, 10_080, 360)  # minimum, maximum, default
 # get_music_videos (provider capability music_videos): videos on these services, which Sonara plays in their own
 # embedded players. Body {track: {title, artists, album, duration_ms, isrc, musicbrainz_recording_id}, limit};
 # answer {videos: [{url, title, channel?, duration_ms?, official?, kind?, confidence?}]}.
@@ -173,6 +206,9 @@ class Manifest:
     # Recording versions: [{slug, name, description?, category, same_performance?, keywords?}]; needs versions:write
     # (sonara_sdk.versions)
     version_types: list[dict[str, Any]] = field(default_factory=list)
+    # Sonara Watch: [{key, label, description?, fields?, min_interval_minutes?}]; needs watch:targets and a provider
+    # with the watch_targets capability (see WATCH_TARGET_KEYS)
+    watch_targets: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: str | Path) -> Manifest:
@@ -214,7 +250,8 @@ class Manifest:
         return (problems + self._config_problems() + self._ui_problems() + self._assets_problems()
                 + automation.check(self.automation, self.permissions)
                 + storage.check(self.storage, self.permissions, self.capabilities, self.runtime)
-                + versions.check(self.version_types, self.permissions, self.runtime))  # fmt: skip
+                + versions.check(self.version_types, self.permissions, self.runtime)
+                + self._watch_target_problems())  # fmt: skip
 
     def _config_problems(self) -> list[str]:
         """``config_schema`` checked like the server checks it (keys, field types, lengths, limits, unknown keys)."""
@@ -232,6 +269,76 @@ class Manifest:
                 problems.append(f"{where}: an object with type and title")
                 continue
             problems += _config_field_problems(where, spec)
+        return problems
+
+    def _watch_target_problems(self) -> list[str]:
+        """``watch_targets`` checked like the server checks it: keys, labels, non-secret fields, the interval, and the
+        watch:targets permission and the provider's watch_targets capability going together with the section."""
+        targets: Any = self.watch_targets
+        provider = self.provider if isinstance(self.provider, dict) else {}
+        capable = WATCH_TARGETS_CAPABILITY in (provider.get("capabilities") or [])
+        if not targets:
+            problems = []
+            if WATCH_TARGETS_PERMISSION in self.permissions:
+                problems.append(f"permissions: {WATCH_TARGETS_PERMISSION} needs watch_targets")
+            if capable:
+                problems.append(f"provider.capabilities: {WATCH_TARGETS_CAPABILITY} needs watch_targets")
+            return problems
+        if not isinstance(targets, list):
+            return ["watch_targets: a list of target types"]
+        problems = []
+        if self.runtime == "static":
+            problems.append("watch_targets: a static module has no service to check targets")
+        if WATCH_TARGETS_PERMISSION not in self.permissions:
+            problems.append(f"watch_targets need the {WATCH_TARGETS_PERMISSION} permission")
+        if not capable:
+            problems.append(f"watch_targets need a provider with the {WATCH_TARGETS_CAPABILITY} capability")
+        if len(targets) > MAX_WATCH_TARGETS:
+            problems.append(f"watch_targets: at most {MAX_WATCH_TARGETS}")
+        seen: set[str] = set()
+        for i, spec in enumerate(targets):
+            where = f"watch_targets[{i}]"
+            if not isinstance(spec, dict):
+                problems.append(f"{where}: an object with key and label")
+                continue
+            problems += [f"{where}: unknown field {k}" for k in spec if k not in WATCH_TARGET_KEYS]
+            key = spec.get("key")
+            if not isinstance(key, str) or not WATCH_TARGET_KEY.fullmatch(key):
+                problems.append(f"{where}.key: 2-32 lower case letters, digits and _, starting with a letter")
+            elif key in seen:
+                problems.append("watch_targets: a key is used twice")
+            else:
+                seen.add(key)
+            label = spec.get("label")
+            if not isinstance(label, str) or not 1 <= len(label) <= WATCH_LABEL_MAX:
+                problems.append(f"{where}.label: 1-{WATCH_LABEL_MAX} characters")
+            description = spec.get("description")
+            if description is not None and (not isinstance(description, str)
+                                            or len(description) > WATCH_DESCRIPTION_MAX):  # fmt: skip
+                problems.append(f"{where}.description: at most {WATCH_DESCRIPTION_MAX} characters")
+            fields: Any = spec.get("fields", {})
+            if not isinstance(fields, dict) or len(fields) > MAX_WATCH_TARGET_FIELDS:
+                problems.append(f"{where}.fields: an object of at most {MAX_WATCH_TARGET_FIELDS} settings")
+                fields = {}
+            for name, field_spec in fields.items():
+                at = f"{where}.fields.{name}"
+                if not isinstance(name, str) or not CONFIG_KEY.fullmatch(name):
+                    problems.append(f"{at}: lower case letters, digits and _")
+                if not isinstance(field_spec, dict):
+                    problems.append(f"{at}: an object with type and title")
+                    continue
+                problems += _config_field_problems(at, field_spec)
+                if field_spec.get("secret") is True:
+                    problems.append(f"{at}: target settings are never secret (they belong to a person)")
+            interval = spec.get("min_interval_minutes", WATCH_INTERVAL_MINUTES[2])
+            if (
+                not isinstance(interval, int)
+                or isinstance(interval, bool)
+                or not (WATCH_INTERVAL_MINUTES[0] <= interval <= WATCH_INTERVAL_MINUTES[1])
+            ):
+                problems.append(
+                    f"{where}.min_interval_minutes: {WATCH_INTERVAL_MINUTES[0]}-{WATCH_INTERVAL_MINUTES[1]}"
+                )
         return problems
 
     def _items(self, group: str) -> list[dict[str, Any]]:

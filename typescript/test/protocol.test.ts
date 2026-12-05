@@ -144,3 +144,43 @@ test("the version_types section matches the protocol description", async () => {
   assert.deepEqual(added.map((e) => protocol.events[e].needs), added.map(() => "library:read"));
   assert.equal(protocol.events["track.alternative_version_discovered"].scope, "user");
 });
+
+test("watch_targets section matches the protocol description", async () => {
+  const m = await import("../src/manifest.js");
+  const section = protocol.watch_targets;
+  assert.deepEqual([section.needs, section.capability], [m.WATCH_TARGETS_PERMISSION, m.WATCH_TARGETS_CAPABILITY]);
+  assert.deepEqual(protocol.permissions[m.WATCH_TARGETS_PERMISSION].scopes, []);
+  assert.deepEqual([...m.PROVIDER_CAPABILITIES], protocol.provider_capabilities);
+  assert.ok((m.PROVIDER_OPERATIONS as readonly string[]).includes(section.operation));
+  assert.deepEqual([...m.PROVIDER_OPERATIONS], protocol.provider_operations);
+  assert.deepEqual([...m.WATCH_TARGET_KEYS], section.keys);
+  assert.equal(m.WATCH_TARGET_KEY.source, section.key_pattern);
+  assert.deepEqual([...m.CONFIG_FIELD_TYPES], section.field_types);
+  assert.deepEqual([m.WATCH_LIMITS.types, m.WATCH_LIMITS.fields, m.WATCH_LIMITS.items], [section.max_types, section.max_fields, section.max_items]);
+  assert.deepEqual(m.WATCH_INTERVAL_MINUTES, section.interval_minutes);
+  assert.deepEqual([...m.WATCH_REQUEST_FIELDS], section.request_fields);
+  assert.deepEqual([...m.WATCH_RESPONSE_FIELDS], section.response_fields);
+  assert.deepEqual([...m.WATCH_ITEM_FIELDS], section.item_fields);
+  assert.deepEqual([...m.WATCH_ITEM_KINDS], section.item_kinds);
+  const watch = Object.entries(protocol.events as Record<string, { scope: string; needs: string }>).filter(([e]) => e.startsWith("watch."));
+  assert.equal(watch.length, 15);
+  for (const [, info] of watch) assert.equal(info.needs, "library:read");
+  assert.equal(protocol.realtime.channels.watch, "library:read");
+});
+
+test("watch_targets are checked offline like the server checks them", async () => {
+  const { checkManifest } = await import("../src/manifest.js");
+  type M = Parameters<typeof checkManifest>[0];
+  const base = { id: "community.example.labels", name: "Labels", version: "1.0.0", sonara_api_version: "1", runtime: "container",
+    entrypoint: "http://labels:8080", permissions: ["watch:targets"], provider: { name: "Labels", capabilities: ["watch_targets"] } } as M;
+  const good = { key: "label_feed", label: "Label newsletter", fields: { label: { type: "string", title: "Label", required: true } }, min_interval_minutes: 720 } as const;
+  assert.deepEqual(checkManifest({ ...base, watch_targets: [good] }), []);
+  assert.deepEqual(checkManifest(base), ["permissions: watch:targets needs watch_targets", "provider.capabilities: watch_targets needs watch_targets"]);
+  const problems = checkManifest({ ...base, permissions: [], provider: { capabilities: [] },
+    watch_targets: [good, { ...good, fields: { token: { type: "string", title: "Token", secret: true } }, min_interval_minutes: 5 }] });
+  assert.ok(problems.includes("watch_targets need the watch:targets permission"));
+  assert.ok(problems.includes("watch_targets need a provider with the watch_targets capability"));
+  assert.ok(problems.includes("watch_targets: a key is used twice"));
+  assert.ok(problems.some((p) => p.includes("never secret")));
+  assert.ok(problems.includes("watch_targets[1].min_interval_minutes: 60-10080"));
+});

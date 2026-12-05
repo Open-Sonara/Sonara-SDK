@@ -12,6 +12,7 @@ export const PERMISSIONS = [
   "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
   "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload", "analysis:write",
   "notifications:read", "automation:triggers", "automation:actions", "storage:adapter", "versions:write",
+  "watch:targets",
 ] as const;
 
 /** Scopes only a module's service key gets (personal API keys can't use the endpoints behind them). */
@@ -53,6 +54,11 @@ export const EVENTS = [
   "quality.upgrade_available", "quality.approval_required", "quality.upgrade_started", "quality.upgrade_completed",
   "quality.upgrade_failed", "quality.preferred_changed", "quality.backup_created", "quality.backup_failed",
   "quality.backup_expiring", "quality.backup_expired", "quality.backup_quota_reached", "quality.rollback_completed",
+  // Sonara Watch (Phase 37): the shared catalog (system) and one person's monitoring (user)
+  "watch.release_date_changed", "watch.release_delayed", "watch.release_cancelled", "watch.release_available",
+  "watch.catalog_changed", "watch.collaboration_discovered", "watch.music_video_discovered", "watch.monitoring_failed",
+  "watch.quota_reached", "watch.monitoring_paused", "watch.monitoring_resumed", "watch.release_approaching",
+  "watch.release_due", "watch.discovery_matched", "watch.playlist_changed",
 ] as const;
 
 export const CAPABILITIES = [
@@ -243,6 +249,22 @@ export interface Manifest {
   storage?: Storage;
   /** Recording versions: version types the module adds (up to 20; needs `versions:write`). */
   version_types?: VersionType[];
+  /** Sonara Watch: kinds of monitoring targets the module checks (up to 10; needs `watch:targets` and a provider with
+   * the `watch_targets` capability). */
+  watch_targets?: WatchTargetType[];
+}
+
+/** A kind of monitoring target a module adds to Sonara Watch (the manifest's `watch_targets`). */
+export interface WatchTargetType {
+  /** 2-32 lower case letters, digits and _, starting with a letter. Targets of it are monitoring targets of kind
+   * `module` with `module_type` `<module id>:<key>`. */
+  key: string;
+  label: string;
+  description?: string;
+  /** The target's settings form, like `config_schema` but never secret (they belong to a person). */
+  fields?: Record<string, ConfigField>;
+  /** How often one target may be checked at most (60-10080 minutes; 360 by default). */
+  min_interval_minutes?: number;
 }
 
 const ID = /^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/;
@@ -274,7 +296,39 @@ export const PROVIDER_OPERATIONS = [
   "get_recommendations", "get_preview", "get_tracklist", "get_music_videos",
   // Sonara Collections (Phase 35): catalog work
   "get_artist_discography", "get_release_group", "get_release", "get_upcoming_releases",
+  // Sonara Watch (Phase 37): the module's own monitoring target types
+  "watch_check",
 ] as const;
+/** Provider capabilities (the manifest's `provider.capabilities`), Sonara Collections' and Sonara Watch's included. A
+ * listing is never availability for download, and never permission to acquire. */
+export const PROVIDER_CAPABILITIES = [
+  "track_search", "album_search", "artist_search", "playlist_import", "catalog_metadata", "artwork", "music_videos",
+  "audio_previews", "recommendations", "tracklists", "artist_discography", "release_groups", "release_tracklists",
+  "upcoming_releases", "catalog_changes", "release_availability", "regional_availability", "event_notifications",
+  "label_releases", "catalog_search", "watch_targets",
+] as const;
+/**
+ * Sonara Watch (Phase 37): the manifest's `watch_targets`. Needs the `watch:targets` permission and a provider with
+ * the `watch_targets` capability; never on static modules. Sonara calls `POST /sonara/v1/provider/watch_check` with
+ * `{ type, filters, since, cursor }` for due targets, within Watch's request budget, and expects `{ items: [{ id, kind,
+ * title, artist?, release_title?, release_date?, published_at?, musicbrainz_artist_id?, musicbrainz_release_group_id?,
+ * isrc?, url?, confidence? }], cursor? }` (at most 25 items). Requests carry the target's settings only, never who
+ * watches it; titles are kept as plain text and `url` (https) is shown as the item's source, never fetched or followed.
+ */
+export const WATCH_TARGETS_PERMISSION = "watch:targets";
+export const WATCH_TARGETS_CAPABILITY = "watch_targets";
+export const WATCH_TARGET_KEY = /^[a-z][a-z0-9_]{1,31}$/;
+export const WATCH_TARGET_KEYS = ["key", "label", "description", "fields", "min_interval_minutes"] as const;
+export const WATCH_ITEM_KINDS = ["release", "recording", "video", "announcement", "event"] as const;
+export const WATCH_ITEM_FIELDS = [
+  "id", "kind", "title", "artist", "release_title", "release_date", "published_at", "musicbrainz_artist_id",
+  "musicbrainz_release_group_id", "isrc", "url", "confidence",
+] as const;
+export const WATCH_REQUEST_FIELDS = ["type", "filters", "since", "cursor"] as const;
+export const WATCH_RESPONSE_FIELDS = ["items", "cursor"] as const;
+export const WATCH_LIMITS = { types: 10, fields: 10, items: 25, label: 60, description: 300 } as const;
+/** Minimum, maximum and default of a target type's `min_interval_minutes`. */
+export const WATCH_INTERVAL_MINUTES = { minimum: 60, maximum: 10_080, default: 360 } as const;
 /**
  * `get_music_videos` (provider capability `music_videos`): body `{ track: { title, artists, album, duration_ms, isrc,
  * musicbrainz_recording_id }, limit }`, answer `{ videos: [{ url, title, channel?, duration_ms?, official?, kind?,
@@ -317,7 +371,63 @@ export function checkManifest(manifest: Manifest): string[] {
     problems.push("events need the events:subscribe permission");
   return [...problems, ...configProblems(manifest.config_schema), ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets),
     ...checkAutomation(manifest.automation, permissions), ...checkStorage(manifest.storage, permissions, manifest.capabilities ?? [], manifest.runtime),
-    ...checkVersionTypes(manifest.version_types, permissions, manifest.runtime)];
+    ...checkVersionTypes(manifest.version_types, permissions, manifest.runtime), ...watchTargetProblems(manifest, permissions)];
+}
+
+/** `watch_targets` checked like the server checks it: keys, labels, non-secret fields, the interval, and the
+ * `watch:targets` permission and the provider's `watch_targets` capability going together with the section. */
+function watchTargetProblems(manifest: Manifest, permissions: readonly string[]): string[] {
+  const targets: unknown = manifest.watch_targets;
+  const capable = (manifest.provider?.capabilities ?? []).includes(WATCH_TARGETS_CAPABILITY);
+  const problems: string[] = [];
+  if (targets === undefined || targets === null || (Array.isArray(targets) && targets.length === 0)) {
+    if (permissions.includes(WATCH_TARGETS_PERMISSION)) problems.push(`permissions: ${WATCH_TARGETS_PERMISSION} needs watch_targets`);
+    if (capable) problems.push(`provider.capabilities: ${WATCH_TARGETS_CAPABILITY} needs watch_targets`);
+    return problems;
+  }
+  if (!Array.isArray(targets)) return ["watch_targets: a list of target types"];
+  if (manifest.runtime === "static") problems.push("watch_targets: a static module has no service to check targets");
+  if (!permissions.includes(WATCH_TARGETS_PERMISSION)) problems.push(`watch_targets need the ${WATCH_TARGETS_PERMISSION} permission`);
+  if (!capable) problems.push(`watch_targets need a provider with the ${WATCH_TARGETS_CAPABILITY} capability`);
+  if (targets.length > WATCH_LIMITS.types) problems.push(`watch_targets: at most ${WATCH_LIMITS.types}`);
+  const seen = new Set<string>();
+  targets.forEach((spec: unknown, i) => {
+    const where = `watch_targets[${i}]`;
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      problems.push(`${where}: an object with key and label`);
+      return;
+    }
+    const target = spec as Loose;
+    for (const name of Object.keys(target)) if (!has(WATCH_TARGET_KEYS, name)) problems.push(`${where}: unknown field ${name}`);
+    const key = target["key"];
+    if (typeof key !== "string" || !WATCH_TARGET_KEY.test(key)) problems.push(`${where}.key: 2-32 lower case letters, digits and _, starting with a letter`);
+    else if (seen.has(key)) problems.push("watch_targets: a key is used twice");
+    else seen.add(key);
+    const label = target["label"];
+    if (typeof label !== "string" || label.length < 1 || label.length > WATCH_LIMITS.label) problems.push(`${where}.label: 1-${WATCH_LIMITS.label} characters`);
+    const description = target["description"];
+    if (description !== undefined && description !== null && (typeof description !== "string" || description.length > WATCH_LIMITS.description))
+      problems.push(`${where}.description: at most ${WATCH_LIMITS.description} characters`);
+    let fields: unknown = target["fields"] ?? {};
+    if (!fields || typeof fields !== "object" || Array.isArray(fields) || Object.keys(fields).length > WATCH_LIMITS.fields) {
+      problems.push(`${where}.fields: an object of at most ${WATCH_LIMITS.fields} settings`);
+      fields = {};
+    }
+    for (const [name, field] of Object.entries(fields as Loose)) {
+      const at = `${where}.fields.${name}`;
+      if (!CONFIG_KEY.test(name)) problems.push(`${at}: lower case letters, digits and _`);
+      if (!field || typeof field !== "object" || Array.isArray(field)) {
+        problems.push(`${at}: an object with type and title`);
+        continue;
+      }
+      problems.push(...configFieldProblems(at, field as Loose));
+      if ((field as Loose)["secret"] === true) problems.push(`${at}: target settings are never secret (they belong to a person)`);
+    }
+    const interval = target["min_interval_minutes"] ?? WATCH_INTERVAL_MINUTES.default;
+    if (!isNumber(interval) || !Number.isInteger(interval) || interval < WATCH_INTERVAL_MINUTES.minimum || interval > WATCH_INTERVAL_MINUTES.maximum)
+      problems.push(`${where}.min_interval_minutes: ${WATCH_INTERVAL_MINUTES.minimum}-${WATCH_INTERVAL_MINUTES.maximum}`);
+  });
+  return problems;
 }
 
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -336,29 +446,35 @@ function configProblems(schema: unknown): string[] {
       problems.push(`${where}: an object with type and title`);
       continue;
     }
-    const field = spec as Loose;
-    for (const name of Object.keys(field)) if (!has(CONFIG_FIELDS, name)) problems.push(`${where}: unknown field ${name}`);
-    if (!has(CONFIG_FIELD_TYPES, field["type"])) problems.push(`${where}.type: one of ${CONFIG_FIELD_TYPES.join(", ")}`);
-    const title = field["title"];
-    if (typeof title !== "string" || title.trim().length < 1 || title.trim().length > CONFIG_LIMITS.title)
-      problems.push(`${where}.title: 1-${CONFIG_LIMITS.title} characters`);
-    const description = field["description"];
-    if (description !== undefined && description !== null && (typeof description !== "string" || description.trim().length > CONFIG_LIMITS.description))
-      problems.push(`${where}.description: at most ${CONFIG_LIMITS.description} characters`);
-    const choices = field["enum"];
-    if (choices !== undefined && choices !== null && (!Array.isArray(choices) || choices.length > CONFIG_LIMITS.enum || !choices.every((c) => typeof c === "string" || isNumber(c))))
-      problems.push(`${where}.enum: a list of at most ${CONFIG_LIMITS.enum} texts or numbers`);
-    for (const bound of ["minimum", "maximum"] as const)
-      if (field[bound] !== undefined && field[bound] !== null && !isNumber(field[bound])) problems.push(`${where}.${bound}: a number`);
-    const maxLength = field["max_length"];
-    if (maxLength !== undefined && maxLength !== null && (!isNumber(maxLength) || !Number.isInteger(maxLength) || maxLength < CONFIG_LIMITS.maxLength.minimum || maxLength > CONFIG_LIMITS.maxLength.maximum))
-      problems.push(`${where}.max_length: ${CONFIG_LIMITS.maxLength.minimum}-${CONFIG_LIMITS.maxLength.maximum}`);
-    const pattern = field["pattern"];
-    if (pattern !== undefined && pattern !== null && (typeof pattern !== "string" || pattern.trim().length > CONFIG_LIMITS.pattern))
-      problems.push(`${where}.pattern: at most ${CONFIG_LIMITS.pattern} characters`);
-    for (const flag of ["secret", "required"] as const)
-      if (flag in field && typeof field[flag] !== "boolean") problems.push(`${where}.${flag}: true or false`);
+    problems.push(...configFieldProblems(where, spec as Loose));
   }
+  return problems;
+}
+
+/** One setting of `config_schema` (or of a Watch target type's `fields`): what the server's ConfigField refuses. */
+function configFieldProblems(where: string, field: Loose): string[] {
+  const problems: string[] = [];
+  for (const name of Object.keys(field)) if (!has(CONFIG_FIELDS, name)) problems.push(`${where}: unknown field ${name}`);
+  if (!has(CONFIG_FIELD_TYPES, field["type"])) problems.push(`${where}.type: one of ${CONFIG_FIELD_TYPES.join(", ")}`);
+  const title = field["title"];
+  if (typeof title !== "string" || title.trim().length < 1 || title.trim().length > CONFIG_LIMITS.title)
+    problems.push(`${where}.title: 1-${CONFIG_LIMITS.title} characters`);
+  const description = field["description"];
+  if (description !== undefined && description !== null && (typeof description !== "string" || description.trim().length > CONFIG_LIMITS.description))
+    problems.push(`${where}.description: at most ${CONFIG_LIMITS.description} characters`);
+  const choices = field["enum"];
+  if (choices !== undefined && choices !== null && (!Array.isArray(choices) || choices.length > CONFIG_LIMITS.enum || !choices.every((c) => typeof c === "string" || isNumber(c))))
+    problems.push(`${where}.enum: a list of at most ${CONFIG_LIMITS.enum} texts or numbers`);
+  for (const bound of ["minimum", "maximum"] as const)
+    if (field[bound] !== undefined && field[bound] !== null && !isNumber(field[bound])) problems.push(`${where}.${bound}: a number`);
+  const maxLength = field["max_length"];
+  if (maxLength !== undefined && maxLength !== null && (!isNumber(maxLength) || !Number.isInteger(maxLength) || maxLength < CONFIG_LIMITS.maxLength.minimum || maxLength > CONFIG_LIMITS.maxLength.maximum))
+    problems.push(`${where}.max_length: ${CONFIG_LIMITS.maxLength.minimum}-${CONFIG_LIMITS.maxLength.maximum}`);
+  const pattern = field["pattern"];
+  if (pattern !== undefined && pattern !== null && (typeof pattern !== "string" || pattern.trim().length > CONFIG_LIMITS.pattern))
+    problems.push(`${where}.pattern: at most ${CONFIG_LIMITS.pattern} characters`);
+  for (const flag of ["secret", "required"] as const)
+    if (flag in field && typeof field[flag] !== "boolean") problems.push(`${where}.${flag}: true or false`);
   return problems;
 }
 
