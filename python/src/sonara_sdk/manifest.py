@@ -187,6 +187,8 @@ MIGRATION_CATEGORIES = ("users", "media", "storage", "library", "metadata", "art
                         "smart_playlists", "favorites", "ratings", "follows", "play_counts", "history", "wishlist",
                         "collections", "monitoring", "quality_profiles", "automation", "lyrics", "music_videos",
                         "preferences", "settings")  # fmt: skip
+# only Sonara bundles carry these: a module adapter declares them unsupported (they have no module records)
+MIGRATION_BUNDLE_ONLY = ("automation", "lyrics", "preferences", "settings")
 MIGRATION_CATEGORY_KEYS = ("support", "reason", "incremental")
 MIGRATION_SUPPORT_LEVELS = ("full", "partial", "unsupported")  # what the manifest declares per category
 MIGRATION_PATH = "/migration/{key}/{operation}"  # under /sonara/v1, called by Sonara
@@ -622,6 +624,8 @@ def _migration_adapter_problems(where: str, spec: dict[str, Any]) -> list[str]:
         support, reason = declared.get("support"), declared.get("reason")
         if support not in MIGRATION_SUPPORT_LEVELS:
             problems.append(f"{at}.support: full, partial or unsupported")
+        elif isinstance(category, str) and category.strip() in MIGRATION_BUNDLE_ONLY and support != "unsupported":
+            problems.append(f"{at}: only Sonara bundles carry this category, declare it unsupported")
         if reason is not None and (not isinstance(reason, str) or len(reason.strip()) > MIGRATION_REASON_MAX):
             problems.append(f"{at}.reason: at most {MIGRATION_REASON_MAX} characters")
         elif support in MIGRATION_SUPPORT_LEVELS[1:] and not (reason or "").strip():

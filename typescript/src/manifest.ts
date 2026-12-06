@@ -391,6 +391,8 @@ export const MIGRATION_CATEGORIES = [
   "ratings", "follows", "play_counts", "history", "wishlist", "collections", "monitoring", "quality_profiles",
   "automation", "lyrics", "music_videos", "preferences", "settings",
 ] as const;
+/** Only Sonara bundles carry these: a module adapter declares them unsupported (they have no module records). */
+export const MIGRATION_BUNDLE_ONLY = ["automation", "lyrics", "preferences", "settings"] as const;
 export const MIGRATION_CATEGORY_KEYS = ["support", "reason", "incremental"] as const;
 /** What the manifest declares per category. */
 export const MIGRATION_SUPPORT_LEVELS = ["full", "partial", "unsupported"] as const;
@@ -536,6 +538,8 @@ function migrationAdapterFieldProblems(where: string, adapter: Loose): string[] 
     const support = declared["support"];
     const reason = declared["reason"];
     if (!has(MIGRATION_SUPPORT_LEVELS, support)) problems.push(`${at}.support: full, partial or unsupported`);
+    else if (has(MIGRATION_BUNDLE_ONLY, category.trim()) && support !== "unsupported")
+      problems.push(`${at}: only Sonara bundles carry this category, declare it unsupported`);
     if (reason !== undefined && reason !== null && (typeof reason !== "string" || reason.trim().length > MIGRATION_LIMITS.reason))
       problems.push(`${at}.reason: at most ${MIGRATION_LIMITS.reason} characters`);
     else if ((support === "partial" || support === "unsupported") && !(typeof reason === "string" && reason.trim()))

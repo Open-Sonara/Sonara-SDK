@@ -209,7 +209,9 @@ test("migration_adapters section matches the protocol description", async () => 
   assert.deepEqual(m.MIGRATION_RESPONSE_FIELDS, Object.fromEntries(Object.entries(operations).map(([op, spec]) => [op, spec.response])));
   assert.equal(section.operations.records.limit, m.MIGRATION_LIMITS.records);
   assert.deepEqual([section.timeout_s, section.max_json_response_bytes], [m.MIGRATION_LIMITS.timeoutS, m.MIGRATION_LIMITS.maxJsonResponse]);
-  assert.deepEqual(Object.keys(section.category_records), [...m.MIGRATION_CATEGORIES]);
+  assert.deepEqual(Object.keys(section.category_records), m.MIGRATION_CATEGORIES.filter((c) => !(m.MIGRATION_BUNDLE_ONLY as readonly string[]).includes(c)));
+  for (const record of Object.values(section.category_records as Record<string, string>)) assert.ok(record in section.record_types);
+  assert.deepEqual([...m.MIGRATION_BUNDLE_ONLY], section.bundle_only_categories);
   const migration = Object.entries(protocol.events as Record<string, { scope: string; needs: string }>).filter(([e]) => e.startsWith("migration."));
   assert.equal(migration.length, 16);
   for (const [event, info] of migration) {
@@ -252,7 +254,7 @@ test("migration_adapters are checked offline like the server checks them", async
   ]);
   const bad = checkManifest({ ...base, migration_adapters: [{
     key: "Navidrome", name: " ", scope: "everyone", extra: 1, config_schema: { Server: { type: "url", title: "Server" } },
-    categories: { playlists: { support: "partial" }, mixtapes: { support: "full", note: "x" }, history: { support: "maybe", incremental: "yes" } },
+    categories: { playlists: { support: "partial" }, mixtapes: { support: "full", note: "x" }, history: { support: "maybe", incremental: "yes" }, settings: { support: "full" } },
     supported_versions: "x".repeat(201), limitations: ["", "x".repeat(301)],
   }] } as unknown as M);
   assert.deepEqual([...bad].sort(), [
@@ -267,6 +269,7 @@ test("migration_adapters are checked offline like the server checks them", async
     "migration_adapters[0].categories.mixtapes: unknown field note",
     "migration_adapters[0].categories.history.support: full, partial or unsupported",
     "migration_adapters[0].categories.history.incremental: true or false",
+    "migration_adapters[0].categories.settings: only Sonara bundles carry this category, declare it unsupported",
     "migration_adapters[0].supported_versions: at most 200 characters",
     "migration_adapters[0].limitations[0]: a sentence of at most 300 characters",
     "migration_adapters[0].limitations[1]: a sentence of at most 300 characters",

@@ -257,7 +257,9 @@ def test_migration_adapters_section() -> None:
     assert section["operations"]["records"]["limit"] == m.MIGRATION_RECORDS_LIMIT
     assert (section["timeout_s"], section["max_json_response_bytes"]) == (
         m.MIGRATION_TIMEOUT_S, m.MIGRATION_MAX_JSON_RESPONSE)  # fmt: skip
-    assert set(section["category_records"]) == set(m.MIGRATION_CATEGORIES)
+    assert set(section["category_records"]) == set(m.MIGRATION_CATEGORIES) - set(m.MIGRATION_BUNDLE_ONLY)
+    assert set(section["category_records"].values()) <= set(section["record_types"])
+    assert list(section["bundle_only_categories"]) == list(m.MIGRATION_BUNDLE_ONLY)
     events = ["migration.created", "migration.preview_completed", "migration.approved", "migration.started",
               "migration.stage_completed", "migration.records_imported", "migration.match_required",
               "migration.paused", "migration.resumed", "migration.quota_reached", "migration.completed",
@@ -323,6 +325,7 @@ def test_migration_adapters_checked_offline() -> None:
                         "playlists": {"support": "partial"},
                         "mixtapes": {"support": "full", "note": "x"},
                         "history": {"support": "maybe", "incremental": "yes"},
+                        "settings": {"support": "full"},
                     },
                     "supported_versions": "x" * 201,
                     "limitations": ["", "x" * 301],
@@ -342,6 +345,7 @@ def test_migration_adapters_checked_offline() -> None:
         "migration_adapters[0].categories.mixtapes: unknown field note",
         "migration_adapters[0].categories.history.support: full, partial or unsupported",
         "migration_adapters[0].categories.history.incremental: true or false",
+        "migration_adapters[0].categories.settings: only Sonara bundles carry this category, declare it unsupported",
         "migration_adapters[0].supported_versions: at most 200 characters",
         "migration_adapters[0].limitations[0]: a sentence of at most 300 characters",
         "migration_adapters[0].limitations[1]: a sentence of at most 300 characters",

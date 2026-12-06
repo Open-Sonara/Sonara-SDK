@@ -2176,12 +2176,15 @@
       "collections": "monitor",
       "monitoring": "monitor",
       "quality_profiles": "quality_profile",
-      "automation": "automation",
-      "lyrics": "lyrics",
-      "music_videos": "track",
-      "preferences": "preference",
-      "settings": "setting"
+      "music_videos": "track"
     },
+    "bundle_only_categories": [
+      "automation",
+      "lyrics",
+      "preferences",
+      "settings"
+    ],
+    "bundle_only": "only Sonara bundles carry these categories: a module adapter declares them unsupported",
     "secrets": "config_schema fields with secret: true are kept encrypted with the source's credential and sent only in these calls; never logged, returned or exported",
     "privacy": "listening history and personal data are read only for the person who owns the source (or the people an administrator mapped); nothing is written back to the source"
   },
