@@ -1,8 +1,8 @@
 """Building and checking module manifests before registering them with Sonara.
 
 The server validates manifests strictly (``POST /api/v1/modules/validate`` gives the full report); :meth:`check`
-catches the common mistakes offline, the ``automation``, ``storage``, ``version_types`` and ``watch_targets`` sections
-included.
+catches the common mistakes offline, the ``automation``, ``storage``, ``version_types``, ``watch_targets`` and
+``migration_adapters`` sections included.
 :func:`assets_from_folder` builds the ``assets`` section for custom components from a local folder.
 """
 
@@ -21,13 +21,13 @@ PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
                "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload",
                "analysis:write", "notifications:read", "automation:triggers", "automation:actions",
-               "storage:adapter", "versions:write", "watch:targets"}  # fmt: skip
+               "storage:adapter", "versions:write", "watch:targets", "migration:adapter"}  # fmt: skip
 # Scopes only a module's service key gets (personal API keys can't use the endpoints behind them).
 MODULE_ONLY_SCOPES = ("analysis:write", "automation:events", "versions:write")
 CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
                 "recognition_provider", "acquisition_provider", "library_scanner", "filesystem_integration",
                 "storage_integration", "notification_integration", "automation_integration", "ui_extension",
-                "audio_analysis", "recommendation_engine", "export_provider", "theme",
+                "audio_analysis", "recommendation_engine", "export_provider", "theme", "migration_integration",
                 "authentication_integration"}  # fmt: skip
 UNSUPPORTED_CAPABILITIES = {"authentication_integration"}
 FRONTEND_KEYS = ("sidebar", "settings_panels", "dashboard_cards", "context_actions", "page_actions",
@@ -76,7 +76,13 @@ EVENTS = {"track.discovered", "track.imported", "track.identification_requested"
           "watch.release_date_changed", "watch.release_delayed", "watch.release_cancelled", "watch.release_available",
           "watch.catalog_changed", "watch.collaboration_discovered", "watch.music_video_discovered",
           "watch.monitoring_failed", "watch.quota_reached", "watch.monitoring_paused", "watch.monitoring_resumed",
-          "watch.release_approaching", "watch.release_due", "watch.discovery_matched", "watch.playlist_changed"}  # fmt: skip
+          "watch.release_approaching", "watch.release_due", "watch.discovery_matched", "watch.playlist_changed",
+          # Sonara Migration (Phase 38): about the person who owns the migration
+          "migration.created", "migration.preview_completed", "migration.approved", "migration.started",
+          "migration.stage_completed", "migration.records_imported", "migration.match_required", "migration.paused",
+          "migration.resumed", "migration.quota_reached", "migration.completed", "migration.partially_completed",
+          "migration.failed", "migration.rollback_started", "migration.rollback_completed",
+          "migration.sync_completed"}  # fmt: skip
 # static: no service at all, only interface items, custom components and their files.
 RUNTIMES = ("container", "remote", "static")
 # The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.
@@ -161,6 +167,44 @@ WATCH_REQUEST_FIELDS, WATCH_RESPONSE_FIELDS = ("type", "filters", "since", "curs
 MAX_WATCH_TARGETS, MAX_WATCH_TARGET_FIELDS, MAX_WATCH_ITEMS = 10, 10, 25
 WATCH_LABEL_MAX, WATCH_DESCRIPTION_MAX = 60, 300
 WATCH_INTERVAL_MINUTES = (60, 10_080, 360)  # minimum, maximum, default
+# Sonara Migration (Phase 38): the manifest's "migration_adapters", sources the module reads for Sonara Migration, one
+# way into Sonara. Needs the migration:adapter permission and the migration_integration capability; never on static
+# modules. An adapter is "module:<module id>:<key>" (at most 160 characters). Sonara calls
+# POST /sonara/v1/migration/<key>/<operation> (MIGRATION_OPERATIONS), signed, with the source's settings in "config"
+# (secret fields included, kept encrypted with the source's credential and never logged, returned or exported), and
+# reads JSON answers of at most 1 MB within 30 seconds. records pages through a category ({config, category, cursor,
+# source_user_id, limit}: at most 500 records a page; a null cursor ends the category); Sonara turns records into its
+# normalized records (the protocol's record_types) and never writes anything back to the source. Each category an
+# adapter declares is full, partial or unsupported (the last two with a reason people can read), and the capabilities
+# call can't report a category above what the manifest declares. "personal" adapters are connected by people
+# (migration.use), "server" ones (the default) by administrators (migration.manage).
+MIGRATION_PERMISSION, MIGRATION_CAPABILITY = "migration:adapter", "migration_integration"
+MIGRATION_ADAPTER_KEY = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+MIGRATION_ADAPTER_KEYS = ("key", "name", "description", "scope", "config_schema", "categories", "supported_versions",
+                          "limitations")  # fmt: skip
+MIGRATION_SCOPES = ("personal", "server")  # "server" by default
+MIGRATION_CATEGORIES = ("users", "media", "storage", "library", "metadata", "artwork", "tags", "playlists",
+                        "smart_playlists", "favorites", "ratings", "follows", "play_counts", "history", "wishlist",
+                        "collections", "monitoring", "quality_profiles", "automation", "lyrics", "music_videos",
+                        "preferences", "settings")  # fmt: skip
+MIGRATION_CATEGORY_KEYS = ("support", "reason", "incremental")
+MIGRATION_SUPPORT_LEVELS = ("full", "partial", "unsupported")  # what the manifest declares per category
+MIGRATION_PATH = "/migration/{key}/{operation}"  # under /sonara/v1, called by Sonara
+MIGRATION_OPERATIONS = ("test", "capabilities", "users", "records")
+MIGRATION_REQUEST_FIELDS: dict[str, tuple[str, ...]] = {
+    "test": ("config",), "capabilities": ("config",), "users": ("config",),
+    "records": ("config", "category", "cursor", "source_user_id", "limit"),
+}  # fmt: skip
+MIGRATION_RESPONSE_FIELDS: dict[str, tuple[str, ...]] = {
+    "test": ("ok", "detail", "version", "installation_id", "account_ref"),
+    "capabilities": ("version", "categories", "areas", "notes"), "users": ("users",),
+    "records": ("records", "cursor", "total"),
+}  # fmt: skip
+MAX_MIGRATION_ADAPTERS, MAX_MIGRATION_LIMITATIONS, MIGRATION_RECORDS_LIMIT = 10, 20, 500
+MIGRATION_NAME_MAX, MIGRATION_DESCRIPTION_MAX, MIGRATION_REASON_MAX = 80, 300, 300
+MIGRATION_VERSIONS_MAX, MIGRATION_LIMITATION_MAX = 200, 300
+MIGRATION_ADAPTER_MAX = 160  # "module:<module id>:<key>"
+MIGRATION_TIMEOUT_S, MIGRATION_MAX_JSON_RESPONSE = 30, 1_000_000
 # get_music_videos (provider capability music_videos): videos on these services, which Sonara plays in their own
 # embedded players. Body {track: {title, artists, album, duration_ms, isrc, musicbrainz_recording_id}, limit};
 # answer {videos: [{url, title, channel?, duration_ms?, official?, kind?, confidence?}]}.
@@ -209,6 +253,9 @@ class Manifest:
     # Sonara Watch: [{key, label, description?, fields?, min_interval_minutes?}]; needs watch:targets and a provider
     # with the watch_targets capability (see WATCH_TARGET_KEYS)
     watch_targets: list[dict[str, Any]] = field(default_factory=list)
+    # Sonara Migration: [{key, name, description?, scope?, config_schema?, categories, supported_versions?,
+    # limitations?}]; needs migration:adapter and the migration_integration capability (see MIGRATION_ADAPTER_KEYS)
+    migration_adapters: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: str | Path) -> Manifest:
@@ -251,7 +298,7 @@ class Manifest:
                 + automation.check(self.automation, self.permissions)
                 + storage.check(self.storage, self.permissions, self.capabilities, self.runtime)
                 + versions.check(self.version_types, self.permissions, self.runtime)
-                + self._watch_target_problems())  # fmt: skip
+                + self._watch_target_problems() + self._migration_adapter_problems())  # fmt: skip
 
     def _config_problems(self) -> list[str]:
         """``config_schema`` checked like the server checks it (keys, field types, lengths, limits, unknown keys)."""
@@ -339,6 +386,48 @@ class Manifest:
                 problems.append(
                     f"{where}.min_interval_minutes: {WATCH_INTERVAL_MINUTES[0]}-{WATCH_INTERVAL_MINUTES[1]}"
                 )
+        return problems
+
+    def _migration_adapter_problems(self) -> list[str]:
+        """``migration_adapters`` checked like the server checks it: each adapter (:func:`_migration_adapter_problems`),
+        unique keys, the length of ``module:<module id>:<key>``, and the migration:adapter permission and the
+        migration_integration capability going together with the section."""
+        adapters: Any = self.migration_adapters
+        if not adapters:
+            problems = []
+            if MIGRATION_PERMISSION in self.permissions:
+                problems.append(f"permissions: {MIGRATION_PERMISSION} needs migration_adapters")
+            if MIGRATION_CAPABILITY in self.capabilities:
+                problems.append(f"capabilities: {MIGRATION_CAPABILITY} needs migration_adapters")
+            return problems
+        if not isinstance(adapters, list):
+            return ["migration_adapters: a list of migration adapters"]
+        problems = []
+        if self.runtime == "static":
+            problems.append("migration_adapters: a static module has no service to read sources through")
+        if MIGRATION_PERMISSION not in self.permissions:
+            problems.append(f"migration_adapters need the {MIGRATION_PERMISSION} permission")
+        if MIGRATION_CAPABILITY not in self.capabilities:
+            problems.append(f"migration_adapters need the {MIGRATION_CAPABILITY} capability")
+        if len(adapters) > MAX_MIGRATION_ADAPTERS:
+            problems.append(f"migration_adapters: at most {MAX_MIGRATION_ADAPTERS}")
+        seen: set[str] = set()
+        for i, spec in enumerate(adapters):
+            where = f"migration_adapters[{i}]"
+            if not isinstance(spec, dict):
+                problems.append(f"{where}: an object with key, name and categories")
+                continue
+            problems += _migration_adapter_problems(where, spec)
+            key = spec.get("key")
+            if not isinstance(key, str) or not MIGRATION_ADAPTER_KEY.fullmatch(key.strip()):
+                continue
+            key = key.strip()
+            if key in seen:
+                problems.append("migration_adapters: a key is used twice")
+            seen.add(key)
+            if len(f"module:{self.id}:{key}") > MIGRATION_ADAPTER_MAX:
+                problems.append(f"{where}.key: 'module:', the module id, ':' and the key together are at most "
+                                f"{MIGRATION_ADAPTER_MAX} characters")  # fmt: skip
         return problems
 
     def _items(self, group: str) -> list[dict[str, Any]]:
@@ -486,6 +575,69 @@ def _config_field_problems(where: str, spec: dict[str, Any]) -> list[str]:
         problems.append(f"{where}.pattern: at most {CONFIG_PATTERN_MAX} characters")
     problems += [f"{where}.{flag}: true or false" for flag in ("secret", "required")
                  if flag in spec and not isinstance(spec[flag], bool)]  # fmt: skip
+    return problems
+
+
+def _migration_adapter_problems(where: str, spec: dict[str, Any]) -> list[str]:
+    """One entry of ``migration_adapters``: what the server's MigrationAdapterSpec refuses (texts are trimmed first, as
+    the server trims them)."""
+    problems = [f"{where}: unknown field {k}" for k in spec if k not in MIGRATION_ADAPTER_KEYS]
+    key = spec.get("key")
+    if not isinstance(key, str) or not MIGRATION_ADAPTER_KEY.fullmatch(key.strip()):
+        problems.append(f"{where}.key: 2-32 lower case letters, digits and _, starting with a letter")
+    name = spec.get("name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= MIGRATION_NAME_MAX:
+        problems.append(f"{where}.name: 1-{MIGRATION_NAME_MAX} characters")
+    description = spec.get("description")
+    if description is not None and (
+        not isinstance(description, str) or len(description.strip()) > MIGRATION_DESCRIPTION_MAX
+    ):
+        problems.append(f"{where}.description: at most {MIGRATION_DESCRIPTION_MAX} characters")
+    if spec.get("scope", "server") not in MIGRATION_SCOPES:
+        problems.append(f"{where}.scope: personal (people connect it) or server (administrators connect it)")
+    schema: Any = spec.get("config_schema", {})
+    if not isinstance(schema, dict) or len(schema) > MAX_CONFIG_FIELDS:
+        problems.append(f"{where}.config_schema: an object of at most {MAX_CONFIG_FIELDS} settings")
+        schema = {}
+    for setting, field_spec in schema.items():
+        at = f"{where}.config_schema.{setting}"
+        if not isinstance(setting, str) or not CONFIG_KEY.fullmatch(setting.strip()):
+            problems.append(f"{at}: lower case letters, digits and _")
+        if not isinstance(field_spec, dict):
+            problems.append(f"{at}: an object with type and title")
+            continue
+        problems += _config_field_problems(at, field_spec)
+    categories: Any = spec.get("categories")
+    if not isinstance(categories, dict) or not categories:
+        problems.append(f"{where}.categories: an object with at least one migration category")
+        categories = {}
+    for category, declared in categories.items():
+        at = f"{where}.categories.{category}"
+        if not isinstance(category, str) or category.strip() not in MIGRATION_CATEGORIES:
+            problems.append(f"{at}: unknown migration category")
+        if not isinstance(declared, dict):
+            problems.append(f"{at}: an object with support")
+            continue
+        problems += [f"{at}: unknown field {k}" for k in declared if k not in MIGRATION_CATEGORY_KEYS]
+        support, reason = declared.get("support"), declared.get("reason")
+        if support not in MIGRATION_SUPPORT_LEVELS:
+            problems.append(f"{at}.support: full, partial or unsupported")
+        if reason is not None and (not isinstance(reason, str) or len(reason.strip()) > MIGRATION_REASON_MAX):
+            problems.append(f"{at}.reason: at most {MIGRATION_REASON_MAX} characters")
+        elif support in MIGRATION_SUPPORT_LEVELS[1:] and not (reason or "").strip():
+            problems.append(f"{at}: a partial or unsupported category needs a reason people can read")
+        if not isinstance(declared.get("incremental", False), bool):
+            problems.append(f"{at}.incremental: true or false")
+    versions = spec.get("supported_versions")
+    if versions is not None and (not isinstance(versions, str) or len(versions.strip()) > MIGRATION_VERSIONS_MAX):
+        problems.append(f"{where}.supported_versions: at most {MIGRATION_VERSIONS_MAX} characters")
+    limitations: Any = spec.get("limitations", [])
+    if not isinstance(limitations, list) or len(limitations) > MAX_MIGRATION_LIMITATIONS:
+        problems.append(f"{where}.limitations: a list of at most {MAX_MIGRATION_LIMITATIONS} sentences")
+        limitations = []
+    problems += [f"{where}.limitations[{n}]: a sentence of at most {MIGRATION_LIMITATION_MAX} characters"
+                 for n, item in enumerate(limitations)
+                 if not isinstance(item, str) or not 1 <= len(item.strip()) <= MIGRATION_LIMITATION_MAX]  # fmt: skip
     return problems
 
 

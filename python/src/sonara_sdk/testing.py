@@ -44,7 +44,9 @@ from sonara_sdk import storage as store
 from sonara_sdk.module import PREFIX, Module, sign
 from sonara_sdk.socket import CLOSE, PING, PONG, TEXT, FrameReader, MessageAssembler, accept_key, encode_frame
 
-CHANNELS = ("playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch")
+CHANNELS = ("playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration")
+# Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's events).
+SESSION_CHANNELS = ("migration",)
 REPLAY = 200  # like Sonara: the last 200 events can be replayed
 
 
@@ -298,7 +300,8 @@ class MockSonara:
     :meth:`emit` records an event (``{id, type, version, ts, seq, session_id, payload}``) and sends it to every
     listener of its channel: ``GET /api/v1/events`` (server-sent events, with ``since`` / ``Last-Event-ID``
     replay) and the WebSocket ``/api/v1/ws`` (hello, snapshot, subscribe with ``since``, ping, events), both as
-    Sonara speaks them. ``channels`` are the channels the key may read; :meth:`drop_connections` cuts every live
+    Sonara speaks them. ``channels`` are the channels the key may read: every channel but ``SESSION_CHANNELS``, which
+    API keys never reach (add ``migration`` to act as a signed-in session); :meth:`drop_connections` cuts every live
     connection (to test reconnecting).
     """
 
@@ -306,7 +309,7 @@ class MockSonara:
         self.api_key = api_key
         self.heartbeat_s = heartbeat_s
         self.reconnect_ms = reconnect_ms
-        self.channels: set[str] = set(CHANNELS)
+        self.channels: set[str] = set(CHANNELS) - set(SESSION_CHANNELS)
         self.tracks: list[dict[str, Any]] = []
         self.playlists: dict[str, dict[str, Any]] = {}
         self.now_playing: dict[str, Any] = {

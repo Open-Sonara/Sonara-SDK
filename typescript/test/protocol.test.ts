@@ -184,3 +184,100 @@ test("watch_targets are checked offline like the server checks them", async () =
   assert.ok(problems.some((p) => p.includes("never secret")));
   assert.ok(problems.includes("watch_targets[1].min_interval_minutes: 60-10080"));
 });
+
+test("migration_adapters section matches the protocol description", async () => {
+  const m = await import("../src/manifest.js");
+  const { MockSonara, SESSION_CHANNELS } = await import("../src/testing.js");
+  const section = protocol.migration_adapters;
+  assert.deepEqual([section.needs, section.capability], [m.MIGRATION_PERMISSION, m.MIGRATION_CAPABILITY]);
+  assert.deepEqual(protocol.permissions[m.MIGRATION_PERMISSION].scopes, []);
+  assert.equal(protocol.capabilities[m.MIGRATION_CAPABILITY].supported, true);
+  assert.deepEqual([...m.MIGRATION_ADAPTER_KEYS], section.keys);
+  assert.equal(m.MIGRATION_ADAPTER_KEY.source, section.key_pattern);
+  assert.deepEqual([section.adapter_id, section.adapter_id_max], ["module:<module id>:<key>", m.MIGRATION_LIMITS.adapterId]);
+  assert.deepEqual([...m.MIGRATION_SCOPES], section.scopes);
+  assert.deepEqual([...m.CONFIG_FIELD_TYPES], section.field_types);
+  assert.deepEqual([m.MIGRATION_LIMITS.adapters, m.MIGRATION_LIMITS.limitations], [section.max_adapters, section.max_limitations]);
+  assert.deepEqual([...m.MIGRATION_CATEGORIES], section.categories);
+  assert.deepEqual([...m.MIGRATION_CATEGORY_KEYS], section.category_keys);
+  assert.deepEqual([...m.MIGRATION_SUPPORT_LEVELS], section.declared_levels);
+  assert.equal(protocol.request_prefix + m.MIGRATION_PATH, section.path);
+  assert.deepEqual([...m.MIGRATION_OPERATIONS], section.operation_names);
+  assert.deepEqual([...m.MIGRATION_OPERATIONS], Object.keys(section.operations));
+  const operations = section.operations as Record<string, { request: string[]; response: string[] }>;
+  assert.deepEqual(m.MIGRATION_REQUEST_FIELDS, Object.fromEntries(Object.entries(operations).map(([op, spec]) => [op, spec.request])));
+  assert.deepEqual(m.MIGRATION_RESPONSE_FIELDS, Object.fromEntries(Object.entries(operations).map(([op, spec]) => [op, spec.response])));
+  assert.equal(section.operations.records.limit, m.MIGRATION_LIMITS.records);
+  assert.deepEqual([section.timeout_s, section.max_json_response_bytes], [m.MIGRATION_LIMITS.timeoutS, m.MIGRATION_LIMITS.maxJsonResponse]);
+  assert.deepEqual(Object.keys(section.category_records), [...m.MIGRATION_CATEGORIES]);
+  const migration = Object.entries(protocol.events as Record<string, { scope: string; needs: string }>).filter(([e]) => e.startsWith("migration."));
+  assert.equal(migration.length, 16);
+  for (const [event, info] of migration) {
+    assert.ok((m.EVENTS as readonly string[]).includes(event));
+    assert.deepEqual([info.scope, info.needs], ["user", "library:read"]);
+  }
+  const channels = protocol.realtime.channels as Record<string, string>;
+  assert.equal(channels["migration"], "session");
+  assert.deepEqual([...SESSION_CHANNELS], Object.keys(channels).filter((c) => channels[c] === "session"));
+  const sonara = await MockSonara.start();
+  try {
+    // the mock answers an API key, which never reaches session-only channels
+    assert.deepEqual([...sonara.channels].sort(), Object.keys(channels).filter((c) => channels[c] !== "session").sort());
+  } finally {
+    await sonara.stop();
+  }
+});
+
+test("migration_adapters are checked offline like the server checks them", async () => {
+  const { checkManifest } = await import("../src/manifest.js");
+  type M = Parameters<typeof checkManifest>[0];
+  const base = { id: "community.example.navidrome", name: "Navidrome migration", version: "1.0.0", sonara_api_version: "1", runtime: "container",
+    entrypoint: "http://navidrome-migration:8080", permissions: ["migration:adapter"], capabilities: ["migration_integration"] } as M;
+  const good: NonNullable<M["migration_adapters"]>[number] = {
+    key: "navidrome", name: "Navidrome", description: "Playlists, favorites and play counts from a Navidrome server", scope: "personal",
+    config_schema: { url: { type: "string", title: "Server address", required: true }, password: { type: "string", title: "Password", secret: true } },
+    categories: {
+      playlists: { support: "full", incremental: true },
+      play_counts: { support: "partial", reason: "Navidrome keeps no skip counts" },
+      history: { support: "unsupported", reason: "Navidrome keeps play counts, not individual plays" },
+    },
+    supported_versions: "0.50 and later", limitations: ["Smart playlists arrive as their current tracks"],
+  };
+  assert.deepEqual(checkManifest({ ...base, migration_adapters: [good] }), []);
+  assert.deepEqual(checkManifest(base), ["permissions: migration:adapter needs migration_adapters", "capabilities: migration_integration needs migration_adapters"]);
+  assert.deepEqual(checkManifest({ ...base, permissions: [], capabilities: [], migration_adapters: [good, { ...good, key: " navidrome " }] }), [
+    "migration_adapters need the migration:adapter permission",
+    "migration_adapters need the migration_integration capability",
+    "migration_adapters: a key is used twice",
+  ]);
+  const bad = checkManifest({ ...base, migration_adapters: [{
+    key: "Navidrome", name: " ", scope: "everyone", extra: 1, config_schema: { Server: { type: "url", title: "Server" } },
+    categories: { playlists: { support: "partial" }, mixtapes: { support: "full", note: "x" }, history: { support: "maybe", incremental: "yes" } },
+    supported_versions: "x".repeat(201), limitations: ["", "x".repeat(301)],
+  }] } as unknown as M);
+  assert.deepEqual([...bad].sort(), [
+    "migration_adapters[0]: unknown field extra",
+    "migration_adapters[0].key: 2-32 lower case letters, digits and _, starting with a letter",
+    "migration_adapters[0].name: 1-80 characters",
+    "migration_adapters[0].scope: personal (people connect it) or server (administrators connect it)",
+    "migration_adapters[0].config_schema.Server: lower case letters, digits and _",
+    "migration_adapters[0].config_schema.Server.type: one of string, integer, number, boolean",
+    "migration_adapters[0].categories.playlists: a partial or unsupported category needs a reason people can read",
+    "migration_adapters[0].categories.mixtapes: unknown migration category",
+    "migration_adapters[0].categories.mixtapes: unknown field note",
+    "migration_adapters[0].categories.history.support: full, partial or unsupported",
+    "migration_adapters[0].categories.history.incremental: true or false",
+    "migration_adapters[0].supported_versions: at most 200 characters",
+    "migration_adapters[0].limitations[0]: a sentence of at most 300 characters",
+    "migration_adapters[0].limitations[1]: a sentence of at most 300 characters",
+  ].sort());
+  assert.deepEqual(checkManifest({ ...base, migration_adapters: [{ ...good, categories: {} }] }), ["migration_adapters[0].categories: an object with at least one migration category"]);
+  const many = checkManifest({ ...base, migration_adapters: Array.from({ length: 11 }, (_, i) => ({ ...good, key: `source_${i}`, limitations: Array(21).fill("x") })) });
+  assert.ok(many.includes("migration_adapters: at most 10"));
+  assert.ok(many.includes("migration_adapters[0].limitations: a list of at most 20 sentences"));
+  assert.deepEqual(checkManifest({ ...base, id: `community.${"a".repeat(150)}`, migration_adapters: [good] }), [
+    "migration_adapters[0].key: 'module:', the module id, ':' and the key together are at most 160 characters",
+  ]);
+  const asStatic = checkManifest({ ...base, runtime: "static", entrypoint: undefined, migration_adapters: [good] } as M);
+  assert.ok(asStatic.includes("migration_adapters: a static module has no service to read sources through"));
+});

@@ -230,3 +230,132 @@ def test_watch_targets_checked_offline() -> None:
     bad_key = Manifest.from_dict({**base, "watch_targets": [{"key": "Label", "label": "", "extra": 1}]}).check()
     assert {"watch_targets[0]: unknown field extra", "watch_targets[0].label: 1-60 characters"} <= set(bad_key)
     assert any(p.startswith("watch_targets[0].key") for p in bad_key)
+
+
+def test_migration_adapters_section() -> None:
+    from sonara_sdk import manifest as m
+    from sonara_sdk.testing import SESSION_CHANNELS, MockSonara
+
+    section = PROTOCOL["migration_adapters"]
+    assert (section["needs"], section["capability"]) == (m.MIGRATION_PERMISSION, m.MIGRATION_CAPABILITY)
+    assert PROTOCOL["permissions"][m.MIGRATION_PERMISSION]["scopes"] == []
+    assert PROTOCOL["capabilities"][m.MIGRATION_CAPABILITY]["supported"] is True
+    assert list(section["keys"]) == list(m.MIGRATION_ADAPTER_KEYS)
+    assert m.MIGRATION_ADAPTER_KEY.pattern == section["key_pattern"]
+    assert (section["adapter_id"], section["adapter_id_max"]) == ("module:<module id>:<key>", m.MIGRATION_ADAPTER_MAX)
+    assert list(section["scopes"]) == list(m.MIGRATION_SCOPES)
+    assert list(section["field_types"]) == list(m.CONFIG_FIELD_TYPES)
+    assert (section["max_adapters"], section["max_limitations"]) == (
+        m.MAX_MIGRATION_ADAPTERS, m.MAX_MIGRATION_LIMITATIONS)  # fmt: skip
+    assert list(section["categories"]) == list(m.MIGRATION_CATEGORIES)
+    assert list(section["category_keys"]) == list(m.MIGRATION_CATEGORY_KEYS)
+    assert list(section["declared_levels"]) == list(m.MIGRATION_SUPPORT_LEVELS)
+    assert section["path"] == PROTOCOL["request_prefix"] + m.MIGRATION_PATH
+    assert list(section["operation_names"]) == list(section["operations"]) == list(m.MIGRATION_OPERATIONS)
+    assert {op: tuple(spec["request"]) for op, spec in section["operations"].items()} == m.MIGRATION_REQUEST_FIELDS
+    assert {op: tuple(spec["response"]) for op, spec in section["operations"].items()} == m.MIGRATION_RESPONSE_FIELDS
+    assert section["operations"]["records"]["limit"] == m.MIGRATION_RECORDS_LIMIT
+    assert (section["timeout_s"], section["max_json_response_bytes"]) == (
+        m.MIGRATION_TIMEOUT_S, m.MIGRATION_MAX_JSON_RESPONSE)  # fmt: skip
+    assert set(section["category_records"]) == set(m.MIGRATION_CATEGORIES)
+    events = ["migration.created", "migration.preview_completed", "migration.approved", "migration.started",
+              "migration.stage_completed", "migration.records_imported", "migration.match_required",
+              "migration.paused", "migration.resumed", "migration.quota_reached", "migration.completed",
+              "migration.partially_completed", "migration.failed", "migration.rollback_started",
+              "migration.rollback_completed", "migration.sync_completed"]  # fmt: skip
+    assert [e for e in PROTOCOL["events"] if e.startswith("migration.")] == events
+    assert {e: (PROTOCOL["events"][e]["scope"], PROTOCOL["events"][e]["needs"]) for e in events} == dict.fromkeys(
+        events, ("user", "library:read")
+    )
+    channels = PROTOCOL["realtime"]["channels"]
+    assert channels["migration"] == "session"
+    assert list(SESSION_CHANNELS) == [c for c, needs in channels.items() if needs == "session"]
+    assert MockSonara().channels == set(channels) - set(SESSION_CHANNELS)  # the mock answers an API key
+
+
+def test_migration_adapters_checked_offline() -> None:
+    from sonara_sdk.manifest import Manifest
+
+    base = {"id": "community.example.navidrome", "name": "Navidrome migration", "version": "1.0.0",
+            "entrypoint": "http://navidrome-migration:8080", "permissions": ["migration:adapter"],
+            "capabilities": ["migration_integration"]}  # fmt: skip
+    good = {
+        "key": "navidrome",
+        "name": "Navidrome",
+        "description": "Playlists, favorites and play counts from a Navidrome server",
+        "scope": "personal",
+        "config_schema": {
+            "url": {"type": "string", "title": "Server address", "required": True},
+            "password": {"type": "string", "title": "Password", "secret": True},
+        },
+        "categories": {
+            "playlists": {"support": "full", "incremental": True},
+            "play_counts": {"support": "partial", "reason": "Navidrome keeps no skip counts"},
+            "history": {"support": "unsupported", "reason": "Navidrome keeps play counts, not individual plays"},
+        },
+        "supported_versions": "0.50 and later",
+        "limitations": ["Smart playlists arrive as their current tracks"],
+    }
+    assert Manifest.from_dict({**base, "migration_adapters": [good]}).check() == []
+    assert Manifest.from_dict(base).check() == [
+        "permissions: migration:adapter needs migration_adapters",
+        "capabilities: migration_integration needs migration_adapters",
+    ]
+    problems = Manifest.from_dict(
+        {**base, "permissions": [], "capabilities": [], "migration_adapters": [good, {**good, "key": " navidrome "}]}
+    ).check()
+    assert problems == [
+        "migration_adapters need the migration:adapter permission",
+        "migration_adapters need the migration_integration capability",
+        "migration_adapters: a key is used twice",
+    ]
+    bad = Manifest.from_dict(
+        {
+            **base,
+            "migration_adapters": [
+                {
+                    "key": "Navidrome",
+                    "name": " ",
+                    "scope": "everyone",
+                    "extra": 1,
+                    "config_schema": {"Server": {"type": "url", "title": "Server"}},
+                    "categories": {
+                        "playlists": {"support": "partial"},
+                        "mixtapes": {"support": "full", "note": "x"},
+                        "history": {"support": "maybe", "incremental": "yes"},
+                    },
+                    "supported_versions": "x" * 201,
+                    "limitations": ["", "x" * 301],
+                }
+            ],
+        }
+    ).check()
+    assert set(bad) == {
+        "migration_adapters[0]: unknown field extra",
+        "migration_adapters[0].key: 2-32 lower case letters, digits and _, starting with a letter",
+        "migration_adapters[0].name: 1-80 characters",
+        "migration_adapters[0].scope: personal (people connect it) or server (administrators connect it)",
+        "migration_adapters[0].config_schema.Server: lower case letters, digits and _",
+        "migration_adapters[0].config_schema.Server.type: one of string, integer, number, boolean",
+        "migration_adapters[0].categories.playlists: a partial or unsupported category needs a reason people can read",
+        "migration_adapters[0].categories.mixtapes: unknown migration category",
+        "migration_adapters[0].categories.mixtapes: unknown field note",
+        "migration_adapters[0].categories.history.support: full, partial or unsupported",
+        "migration_adapters[0].categories.history.incremental: true or false",
+        "migration_adapters[0].supported_versions: at most 200 characters",
+        "migration_adapters[0].limitations[0]: a sentence of at most 300 characters",
+        "migration_adapters[0].limitations[1]: a sentence of at most 300 characters",
+    }
+    assert Manifest.from_dict({**base, "migration_adapters": [{**good, "categories": {}}]}).check() == [
+        "migration_adapters[0].categories: an object with at least one migration category"
+    ]
+    many = [{**good, "key": f"source_{i}", "limitations": ["x"] * 21} for i in range(11)]
+    problems = Manifest.from_dict({**base, "migration_adapters": many}).check()
+    assert "migration_adapters: at most 10" in problems
+    assert "migration_adapters[0].limitations: a list of at most 20 sentences" in problems
+    long_id = Manifest.from_dict({**base, "id": "community." + "a" * 150, "migration_adapters": [good]}).check()
+    assert long_id == [
+        "migration_adapters[0].key: 'module:', the module id, ':' and the key together are at most 160 characters"
+    ]
+    static = Manifest.from_dict({**base, "runtime": "static", "entrypoint": None, "migration_adapters": [good]})
+    assert "migration_adapters: a static module has no service to read sources through" in static.check()

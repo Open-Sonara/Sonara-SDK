@@ -3,8 +3,9 @@ import { checkStorage, type Storage } from "./storage.js";
 import { checkVersionTypes, type VersionType } from "./versions.js";
 
 /**
- * Module manifest types and an offline check. The server validates strictly; `POST /api/v1/modules/validate`
- * gives the full report. `assetsFromFolder` (in `sonara-sdk/module`, Node) builds the `assets` section.
+ * Module manifest types and an offline check (the `automation`, `storage`, `version_types`, `watch_targets` and
+ * `migration_adapters` sections included). The server validates strictly; `POST /api/v1/modules/validate` gives the
+ * full report. `assetsFromFolder` (in `sonara-sdk/module`, Node) builds the `assets` section.
  */
 
 export const PERMISSIONS = [
@@ -12,7 +13,7 @@ export const PERMISSIONS = [
   "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
   "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload", "analysis:write",
   "notifications:read", "automation:triggers", "automation:actions", "storage:adapter", "versions:write",
-  "watch:targets",
+  "watch:targets", "migration:adapter",
 ] as const;
 
 /** Scopes only a module's service key gets (personal API keys can't use the endpoints behind them). */
@@ -59,13 +60,18 @@ export const EVENTS = [
   "watch.catalog_changed", "watch.collaboration_discovered", "watch.music_video_discovered", "watch.monitoring_failed",
   "watch.quota_reached", "watch.monitoring_paused", "watch.monitoring_resumed", "watch.release_approaching",
   "watch.release_due", "watch.discovery_matched", "watch.playlist_changed",
+  // Sonara Migration (Phase 38): about the person who owns the migration
+  "migration.created", "migration.preview_completed", "migration.approved", "migration.started",
+  "migration.stage_completed", "migration.records_imported", "migration.match_required", "migration.paused",
+  "migration.resumed", "migration.quota_reached", "migration.completed", "migration.partially_completed",
+  "migration.failed", "migration.rollback_started", "migration.rollback_completed", "migration.sync_completed",
 ] as const;
 
 export const CAPABILITIES = [
   "discovery_provider", "metadata_provider", "external_service", "music_video_provider", "recognition_provider",
   "acquisition_provider", "library_scanner", "filesystem_integration", "storage_integration",
   "notification_integration", "automation_integration", "ui_extension", "audio_analysis", "recommendation_engine",
-  "export_provider", "theme", "authentication_integration",
+  "export_provider", "theme", "migration_integration", "authentication_integration",
 ] as const;
 
 export const UNSUPPORTED_CAPABILITIES = ["authentication_integration"] as const;
@@ -252,6 +258,9 @@ export interface Manifest {
   /** Sonara Watch: kinds of monitoring targets the module checks (up to 10; needs `watch:targets` and a provider with
    * the `watch_targets` capability). */
   watch_targets?: WatchTargetType[];
+  /** Sonara Migration: sources the module reads for Sonara Migration (up to 10; needs `migration:adapter` and the
+   * `migration_integration` capability). */
+  migration_adapters?: MigrationAdapter[];
 }
 
 /** A kind of monitoring target a module adds to Sonara Watch (the manifest's `watch_targets`). */
@@ -265,6 +274,35 @@ export interface WatchTargetType {
   fields?: Record<string, ConfigField>;
   /** How often one target may be checked at most (60-10080 minutes; 360 by default). */
   min_interval_minutes?: number;
+}
+
+/** A source a module reads for Sonara Migration (the manifest's `migration_adapters`). */
+export interface MigrationAdapter {
+  /** 2-32 lower case letters, digits and _, starting with a letter. The adapter is `module:<module id>:<key>` (at most
+   * 160 characters) and Sonara calls `POST /sonara/v1/migration/<key>/<operation>`. */
+  key: string;
+  name: string;
+  description?: string;
+  /** `personal`: people connect it (migration.use); `server` (the default): administrators do (migration.manage). */
+  scope?: (typeof MIGRATION_SCOPES)[number];
+  /** The source's connection form; `secret: true` fields are kept encrypted with the source's credential and sent only
+   * in migration calls. */
+  config_schema?: Record<string, ConfigField>;
+  /** What the adapter supports per migration category (at least one). */
+  categories: Partial<Record<(typeof MIGRATION_CATEGORIES)[number], MigrationCategory>>;
+  /** The source versions it reads, for people (at most 200 characters). */
+  supported_versions?: string;
+  /** Up to 20 sentences people read before they migrate. */
+  limitations?: string[];
+}
+
+/** What a migration adapter declares for one category. The capabilities call can't report it any higher. */
+export interface MigrationCategory {
+  support: (typeof MIGRATION_SUPPORT_LEVELS)[number];
+  /** Needed for `partial` and `unsupported`: a reason people can read. */
+  reason?: string;
+  /** It can fetch only what changed since the last run. */
+  incremental?: boolean;
 }
 
 const ID = /^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/;
@@ -331,6 +369,46 @@ export const WATCH_LIMITS = { types: 10, fields: 10, items: 25, label: 60, descr
 /** Minimum, maximum and default of a target type's `min_interval_minutes`. */
 export const WATCH_INTERVAL_MINUTES = { minimum: 60, maximum: 10_080, default: 360 } as const;
 /**
+ * Sonara Migration (Phase 38): the manifest's `migration_adapters`, sources the module reads for Sonara Migration, one
+ * way into Sonara. Needs the `migration:adapter` permission and the `migration_integration` capability; never on
+ * static modules. An adapter is `module:<module id>:<key>` (at most 160 characters). Sonara calls
+ * `POST /sonara/v1/migration/<key>/<operation>` (`MIGRATION_OPERATIONS`), signed, with the source's settings in
+ * `config` (secret fields included, kept encrypted with the source's credential and never logged, returned or
+ * exported), and reads JSON answers of at most 1 MB within 30 seconds. `records` pages through a category (`{ config,
+ * category, cursor, source_user_id, limit }`: at most 500 records a page; a null cursor ends the category); Sonara turns
+ * records into its normalized records (the protocol's `record_types`) and never writes anything back to the source.
+ * Each category an adapter declares is full, partial or unsupported (the last two with a reason people can read), and
+ * the capabilities call can't report a category above what the manifest declares.
+ */
+export const MIGRATION_PERMISSION = "migration:adapter";
+export const MIGRATION_CAPABILITY = "migration_integration";
+export const MIGRATION_ADAPTER_KEY = /^[a-z][a-z0-9_]{1,31}$/;
+export const MIGRATION_ADAPTER_KEYS = ["key", "name", "description", "scope", "config_schema", "categories", "supported_versions", "limitations"] as const;
+/** `server` by default. */
+export const MIGRATION_SCOPES = ["personal", "server"] as const;
+export const MIGRATION_CATEGORIES = [
+  "users", "media", "storage", "library", "metadata", "artwork", "tags", "playlists", "smart_playlists", "favorites",
+  "ratings", "follows", "play_counts", "history", "wishlist", "collections", "monitoring", "quality_profiles",
+  "automation", "lyrics", "music_videos", "preferences", "settings",
+] as const;
+export const MIGRATION_CATEGORY_KEYS = ["support", "reason", "incremental"] as const;
+/** What the manifest declares per category. */
+export const MIGRATION_SUPPORT_LEVELS = ["full", "partial", "unsupported"] as const;
+/** Under `/sonara/v1`, called by Sonara. */
+export const MIGRATION_PATH = "/migration/{key}/{operation}";
+export const MIGRATION_OPERATIONS = ["test", "capabilities", "users", "records"] as const;
+export const MIGRATION_REQUEST_FIELDS = {
+  test: ["config"], capabilities: ["config"], users: ["config"], records: ["config", "category", "cursor", "source_user_id", "limit"],
+} as const;
+export const MIGRATION_RESPONSE_FIELDS = {
+  test: ["ok", "detail", "version", "installation_id", "account_ref"], capabilities: ["version", "categories", "areas", "notes"],
+  users: ["users"], records: ["records", "cursor", "total"],
+} as const;
+export const MIGRATION_LIMITS = {
+  adapters: 10, limitations: 20, records: 500, name: 80, description: 300, reason: 300, supportedVersions: 200, limitation: 300,
+  adapterId: 160, timeoutS: 30, maxJsonResponse: 1_000_000,
+} as const;
+/**
  * `get_music_videos` (provider capability `music_videos`): body `{ track: { title, artists, album, duration_ms, isrc,
  * musicbrainz_recording_id }, limit }`, answer `{ videos: [{ url, title, channel?, duration_ms?, official?, kind?,
  * confidence? }] }` — videos on these services, which Sonara plays in their own embedded players.
@@ -372,7 +450,111 @@ export function checkManifest(manifest: Manifest): string[] {
     problems.push("events need the events:subscribe permission");
   return [...problems, ...configProblems(manifest.config_schema), ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets),
     ...checkAutomation(manifest.automation, permissions), ...checkStorage(manifest.storage, permissions, manifest.capabilities ?? [], manifest.runtime),
-    ...checkVersionTypes(manifest.version_types, permissions, manifest.runtime), ...watchTargetProblems(manifest, permissions)];
+    ...checkVersionTypes(manifest.version_types, permissions, manifest.runtime), ...watchTargetProblems(manifest, permissions),
+    ...migrationAdapterProblems(manifest, permissions)];
+}
+
+/** `migration_adapters` checked like the server checks it: each adapter (`migrationAdapterFieldProblems`), unique keys,
+ * the length of `module:<module id>:<key>`, and the `migration:adapter` permission and the `migration_integration`
+ * capability going together with the section. */
+function migrationAdapterProblems(manifest: Manifest, permissions: readonly string[]): string[] {
+  const adapters: unknown = manifest.migration_adapters;
+  const capabilities: readonly string[] = manifest.capabilities ?? [];
+  const problems: string[] = [];
+  if (adapters === undefined || adapters === null || (Array.isArray(adapters) && adapters.length === 0)) {
+    if (permissions.includes(MIGRATION_PERMISSION)) problems.push(`permissions: ${MIGRATION_PERMISSION} needs migration_adapters`);
+    if (capabilities.includes(MIGRATION_CAPABILITY)) problems.push(`capabilities: ${MIGRATION_CAPABILITY} needs migration_adapters`);
+    return problems;
+  }
+  if (!Array.isArray(adapters)) return ["migration_adapters: a list of migration adapters"];
+  if (manifest.runtime === "static") problems.push("migration_adapters: a static module has no service to read sources through");
+  if (!permissions.includes(MIGRATION_PERMISSION)) problems.push(`migration_adapters need the ${MIGRATION_PERMISSION} permission`);
+  if (!capabilities.includes(MIGRATION_CAPABILITY)) problems.push(`migration_adapters need the ${MIGRATION_CAPABILITY} capability`);
+  if (adapters.length > MIGRATION_LIMITS.adapters) problems.push(`migration_adapters: at most ${MIGRATION_LIMITS.adapters}`);
+  const seen = new Set<string>();
+  adapters.forEach((spec: unknown, i) => {
+    const where = `migration_adapters[${i}]`;
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      problems.push(`${where}: an object with key, name and categories`);
+      return;
+    }
+    problems.push(...migrationAdapterFieldProblems(where, spec as Loose));
+    const raw = (spec as Loose)["key"];
+    if (typeof raw !== "string" || !MIGRATION_ADAPTER_KEY.test(raw.trim())) return;
+    const key = raw.trim();
+    if (seen.has(key)) problems.push("migration_adapters: a key is used twice");
+    seen.add(key);
+    if (`module:${manifest.id}:${key}`.length > MIGRATION_LIMITS.adapterId)
+      problems.push(`${where}.key: 'module:', the module id, ':' and the key together are at most ${MIGRATION_LIMITS.adapterId} characters`);
+  });
+  return problems;
+}
+
+/** One entry of `migration_adapters`: what the server's MigrationAdapterSpec refuses (texts are trimmed first, as the
+ * server trims them). */
+function migrationAdapterFieldProblems(where: string, adapter: Loose): string[] {
+  const problems: string[] = [];
+  const isObject = (value: unknown): value is Loose => !!value && typeof value === "object" && !Array.isArray(value);
+  // a missing key takes the server's default; an explicit null doesn't (the server refuses it)
+  const given = (value: unknown, fallback: unknown): unknown => (value === undefined ? fallback : value);
+  for (const name of Object.keys(adapter)) if (!has(MIGRATION_ADAPTER_KEYS, name)) problems.push(`${where}: unknown field ${name}`);
+  const key = adapter["key"];
+  if (typeof key !== "string" || !MIGRATION_ADAPTER_KEY.test(key.trim())) problems.push(`${where}.key: 2-32 lower case letters, digits and _, starting with a letter`);
+  const name = adapter["name"];
+  if (typeof name !== "string" || name.trim().length < 1 || name.trim().length > MIGRATION_LIMITS.name) problems.push(`${where}.name: 1-${MIGRATION_LIMITS.name} characters`);
+  const description = adapter["description"];
+  if (description !== undefined && description !== null && (typeof description !== "string" || description.trim().length > MIGRATION_LIMITS.description))
+    problems.push(`${where}.description: at most ${MIGRATION_LIMITS.description} characters`);
+  if (!has(MIGRATION_SCOPES, given(adapter["scope"], "server"))) problems.push(`${where}.scope: personal (people connect it) or server (administrators connect it)`);
+  let schema: unknown = given(adapter["config_schema"], {});
+  if (!isObject(schema) || Object.keys(schema).length > MAX_CONFIG_FIELDS) {
+    problems.push(`${where}.config_schema: an object of at most ${MAX_CONFIG_FIELDS} settings`);
+    schema = {};
+  }
+  for (const [setting, field] of Object.entries(schema as Loose)) {
+    const at = `${where}.config_schema.${setting}`;
+    if (!CONFIG_KEY.test(setting.trim())) problems.push(`${at}: lower case letters, digits and _`);
+    if (!isObject(field)) {
+      problems.push(`${at}: an object with type and title`);
+      continue;
+    }
+    problems.push(...configFieldProblems(at, field));
+  }
+  let categories: unknown = adapter["categories"];
+  if (!isObject(categories) || Object.keys(categories).length === 0) {
+    problems.push(`${where}.categories: an object with at least one migration category`);
+    categories = {};
+  }
+  for (const [category, declared] of Object.entries(categories as Loose)) {
+    const at = `${where}.categories.${category}`;
+    if (!has(MIGRATION_CATEGORIES, category.trim())) problems.push(`${at}: unknown migration category`);
+    if (!isObject(declared)) {
+      problems.push(`${at}: an object with support`);
+      continue;
+    }
+    for (const name of Object.keys(declared)) if (!has(MIGRATION_CATEGORY_KEYS, name)) problems.push(`${at}: unknown field ${name}`);
+    const support = declared["support"];
+    const reason = declared["reason"];
+    if (!has(MIGRATION_SUPPORT_LEVELS, support)) problems.push(`${at}.support: full, partial or unsupported`);
+    if (reason !== undefined && reason !== null && (typeof reason !== "string" || reason.trim().length > MIGRATION_LIMITS.reason))
+      problems.push(`${at}.reason: at most ${MIGRATION_LIMITS.reason} characters`);
+    else if ((support === "partial" || support === "unsupported") && !(typeof reason === "string" && reason.trim()))
+      problems.push(`${at}: a partial or unsupported category needs a reason people can read`);
+    if (typeof given(declared["incremental"], false) !== "boolean") problems.push(`${at}.incremental: true or false`);
+  }
+  const versions = adapter["supported_versions"];
+  if (versions !== undefined && versions !== null && (typeof versions !== "string" || versions.trim().length > MIGRATION_LIMITS.supportedVersions))
+    problems.push(`${where}.supported_versions: at most ${MIGRATION_LIMITS.supportedVersions} characters`);
+  let limitations: unknown = given(adapter["limitations"], []);
+  if (!Array.isArray(limitations) || limitations.length > MIGRATION_LIMITS.limitations) {
+    problems.push(`${where}.limitations: a list of at most ${MIGRATION_LIMITS.limitations} sentences`);
+    limitations = [];
+  }
+  (limitations as unknown[]).forEach((item, n) => {
+    if (typeof item !== "string" || item.trim().length < 1 || item.trim().length > MIGRATION_LIMITS.limitation)
+      problems.push(`${where}.limitations[${n}]: a sentence of at most ${MIGRATION_LIMITS.limitation} characters`);
+  });
+  return problems;
 }
 
 /** `watch_targets` checked like the server checks it: keys, labels, non-secret fields, the interval, and the
@@ -452,7 +634,8 @@ function configProblems(schema: unknown): string[] {
   return problems;
 }
 
-/** One setting of `config_schema` (or of a Watch target type's `fields`): what the server's ConfigField refuses. */
+/** One setting of `config_schema` (or of a Watch target type's `fields`, or of a migration adapter's
+ * `config_schema`): what the server's ConfigField refuses. */
 function configFieldProblems(where: string, field: Loose): string[] {
   const problems: string[] = [];
   for (const name of Object.keys(field)) if (!has(CONFIG_FIELDS, name)) problems.push(`${where}: unknown field ${name}`);

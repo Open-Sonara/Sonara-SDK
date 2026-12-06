@@ -37,7 +37,9 @@ import { FrameReader, MessageAssembler, OPCODES, acceptKey, encodeFrame } from "
 import { VERSION_TYPES_FIELDS, VERSION_TYPE_AUTO_CONFIRM, VERSION_TYPE_FIELDS, VERSION_TYPE_LIMITS } from "./versions.js";
 
 /** The event channels Sonara has (the part of an event type before the first dot). */
-export const CHANNELS = ["playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch"] as const;
+export const CHANNELS = ["playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration"] as const;
+/** Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's events). */
+export const SESSION_CHANNELS = ["migration"] as const;
 /** Like Sonara: the last 200 events can be replayed. */
 export const REPLAY = 200;
 
@@ -346,7 +348,8 @@ const errorBody = (code: string, message: string) => ({ error: { code, message }
  * module analysis results and version type suggestions, workflow triggers, and real-time events. `emit()` records an
  * event and sends it to every listener of its channel: `GET /api/v1/events` (server-sent events, with `since` /
  * `Last-Event-ID` replay) and the WebSocket `/api/v1/ws` (hello, snapshot, subscribe with `since`, ping, events), both
- * as Sonara speaks them. `channels` are the channels the key may read; `dropConnections()` cuts every live connection
+ * as Sonara speaks them. `channels` are the channels the key may read: every channel but `SESSION_CHANNELS`, which API
+ * keys never reach (add `migration` to act as a signed-in session); `dropConnections()` cuts every live connection
  * (to test reconnecting). `activeVersionTypes` limits the slugs a module may suggest (null: any); `versionTypes` keeps
  * what it suggested per track.
  */
@@ -357,7 +360,7 @@ export class MockSonara {
   requests: [string, string][] = [];
   /** Every event emitted (replay uses the last 200). */
   events: MockEvent[] = [];
-  channels = new Set<string>(CHANNELS);
+  channels = new Set<string>(CHANNELS.filter((c) => !(SESSION_CHANNELS as readonly string[]).includes(c)));
   scans: Record<string, unknown>[] = [];
   uploads: { filename: string; batch: string; complete: boolean; data: Buffer }[] = [];
   analysis = new Map<string, Record<string, unknown>>();
