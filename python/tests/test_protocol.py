@@ -275,6 +275,26 @@ def test_migration_adapters_section() -> None:
     assert MockSonara().channels == set(channels) - set(SESSION_CHANNELS)  # the mock answers an API key
 
 
+def test_vault_events_and_channel() -> None:
+    """Sonara Vault (Phase 40): sixteen system events (events:subscribe) and the session-only vault channel."""
+    from sonara_sdk.manifest import EVENTS
+    from sonara_sdk.testing import SESSION_CHANNELS, MockSonara
+
+    events = ["vault.backup_started", "vault.backup_completed", "vault.backup_failed", "vault.backup_overdue",
+              "vault.verification_completed", "vault.verification_failed", "vault.restore_test_completed",
+              "vault.restore_test_failed", "vault.recovery_point_created", "vault.recovery_point_expiring",
+              "vault.retention_threshold_reached", "vault.backup_quota_reached",
+              "vault.recovery_objective_violated", "vault.restore_completed", "vault.restore_failed",
+              "vault.protection_blocked"]  # fmt: skip
+    assert [e for e in PROTOCOL["events"] if e.startswith("vault.")] == events
+    assert set(events) <= set(EVENTS)
+    assert {e: (PROTOCOL["events"][e]["scope"], PROTOCOL["events"][e]["needs"]) for e in events} == dict.fromkeys(
+        events, ("system", "events:subscribe")
+    )
+    assert PROTOCOL["realtime"]["channels"]["vault"] == "session" and "vault" in SESSION_CHANNELS
+    assert "vault" not in MockSonara().channels  # API keys never reach Vault's channel
+
+
 def test_migration_adapters_checked_offline() -> None:
     from sonara_sdk.manifest import Manifest
 

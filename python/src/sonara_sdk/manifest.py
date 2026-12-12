@@ -82,7 +82,13 @@ EVENTS = {"track.discovered", "track.imported", "track.identification_requested"
           "migration.stage_completed", "migration.records_imported", "migration.match_required", "migration.paused",
           "migration.resumed", "migration.quota_reached", "migration.completed", "migration.partially_completed",
           "migration.failed", "migration.rollback_started", "migration.rollback_completed",
-          "migration.sync_completed"}  # fmt: skip
+          "migration.sync_completed",
+          # Sonara Vault (Phase 40): backups, verification, restores and protection (system events)
+          "vault.backup_started", "vault.backup_completed", "vault.backup_failed", "vault.backup_overdue",
+          "vault.verification_completed", "vault.verification_failed", "vault.restore_test_completed",
+          "vault.restore_test_failed", "vault.recovery_point_created", "vault.recovery_point_expiring",
+          "vault.retention_threshold_reached", "vault.backup_quota_reached", "vault.recovery_objective_violated",
+          "vault.restore_completed", "vault.restore_failed", "vault.protection_blocked"}  # fmt: skip
 # static: no service at all, only interface items, custom components and their files.
 RUNTIMES = ("container", "remote", "static")
 # The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.

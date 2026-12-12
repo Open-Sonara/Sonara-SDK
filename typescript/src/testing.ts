@@ -37,9 +37,9 @@ import { FrameReader, MessageAssembler, OPCODES, acceptKey, encodeFrame } from "
 import { VERSION_TYPES_FIELDS, VERSION_TYPE_AUTO_CONFIRM, VERSION_TYPE_FIELDS, VERSION_TYPE_LIMITS } from "./versions.js";
 
 /** The event channels Sonara has (the part of an event type before the first dot). */
-export const CHANNELS = ["playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration"] as const;
+export const CHANNELS = ["playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration", "vault"] as const;
 /** Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's events). */
-export const SESSION_CHANNELS = ["migration"] as const;
+export const SESSION_CHANNELS = ["migration", "vault"] as const;
 /** Like Sonara: the last 200 events can be replayed. */
 export const REPLAY = 200;
 

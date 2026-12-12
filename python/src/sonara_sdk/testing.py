@@ -44,9 +44,10 @@ from sonara_sdk import storage as store
 from sonara_sdk.module import PREFIX, Module, sign
 from sonara_sdk.socket import CLOSE, PING, PONG, TEXT, FrameReader, MessageAssembler, accept_key, encode_frame
 
-CHANNELS = ("playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration")
+CHANNELS = ("playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration",
+            "vault")
 # Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's events).
-SESSION_CHANNELS = ("migration",)
+SESSION_CHANNELS = ("migration", "vault")
 REPLAY = 200  # like Sonara: the last 200 events can be replayed
 
 
