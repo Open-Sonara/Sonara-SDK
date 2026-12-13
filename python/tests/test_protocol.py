@@ -295,6 +295,25 @@ def test_vault_events_and_channel() -> None:
     assert "vault" not in MockSonara().channels  # API keys never reach Vault's channel
 
 
+def test_timemachine_events_and_channel() -> None:
+    """Sonara Time Machine (Phase 41): ten events about the person (statistics:read) and the session-only channel."""
+    from sonara_sdk.manifest import EVENTS
+    from sonara_sdk.testing import SESSION_CHANNELS, MockSonara
+
+    events = ["timemachine.memory_available", "timemachine.anniversary_reached",
+              "timemachine.forgotten_favorite_discovered", "timemachine.era_detected",
+              "timemachine.chapter_created", "timemachine.milestone_discovered",
+              "timemachine.historical_mix_generated", "timemachine.historical_recording_missing",
+              "timemachine.history_import_completed", "timemachine.memory_rediscovered"]  # fmt: skip
+    assert [e for e in PROTOCOL["events"] if e.startswith("timemachine.")] == events
+    assert set(events) <= set(EVENTS)
+    assert {e: (PROTOCOL["events"][e]["scope"], PROTOCOL["events"][e]["needs"]) for e in events} == dict.fromkeys(
+        events, ("user", "statistics:read")
+    )
+    assert PROTOCOL["realtime"]["channels"]["timemachine"] == "session" and "timemachine" in SESSION_CHANNELS
+    assert "timemachine" not in MockSonara().channels  # API keys never reach Time Machine's channel
+
+
 def test_migration_adapters_checked_offline() -> None:
     from sonara_sdk.manifest import Manifest
 

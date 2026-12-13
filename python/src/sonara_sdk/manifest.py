@@ -88,7 +88,13 @@ EVENTS = {"track.discovered", "track.imported", "track.identification_requested"
           "vault.verification_completed", "vault.verification_failed", "vault.restore_test_completed",
           "vault.restore_test_failed", "vault.recovery_point_created", "vault.recovery_point_expiring",
           "vault.retention_threshold_reached", "vault.backup_quota_reached", "vault.recovery_objective_violated",
-          "vault.restore_completed", "vault.restore_failed", "vault.protection_blocked"}  # fmt: skip
+          "vault.restore_completed", "vault.restore_failed", "vault.protection_blocked",
+          # Sonara Time Machine (Phase 41): memories, eras, chapters, milestones and soundtracks (the person's events)
+          "timemachine.memory_available", "timemachine.anniversary_reached",
+          "timemachine.forgotten_favorite_discovered", "timemachine.era_detected", "timemachine.chapter_created",
+          "timemachine.milestone_discovered", "timemachine.historical_mix_generated",
+          "timemachine.historical_recording_missing", "timemachine.history_import_completed",
+          "timemachine.memory_rediscovered"}  # fmt: skip
 # static: no service at all, only interface items, custom components and their files.
 RUNTIMES = ("container", "remote", "static")
 # The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.

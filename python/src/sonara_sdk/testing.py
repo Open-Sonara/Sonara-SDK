@@ -45,9 +45,9 @@ from sonara_sdk.module import PREFIX, Module, sign
 from sonara_sdk.socket import CLOSE, PING, PONG, TEXT, FrameReader, MessageAssembler, accept_key, encode_frame
 
 CHANNELS = ("playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration",
-            "vault")
+            "vault", "timemachine")  # fmt: skip
 # Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's events).
-SESSION_CHANNELS = ("migration", "vault")
+SESSION_CHANNELS = ("migration", "vault", "timemachine")
 REPLAY = 200  # like Sonara: the last 200 events can be replayed
 
 

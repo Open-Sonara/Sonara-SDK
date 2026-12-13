@@ -244,6 +244,26 @@ test("Sonara Vault's events and session-only channel match the protocol", async 
   assert.ok((SESSION_CHANNELS as readonly string[]).includes("vault"));
 });
 
+test("Sonara Time Machine's events and session-only channel match the protocol", async () => {
+  const m = await import("../src/manifest.js");
+  const { MockSonara, SESSION_CHANNELS } = await import("../src/testing.js");
+  const timemachine = Object.entries(protocol.events as Record<string, { scope: string; needs: string }>).filter(([e]) => e.startsWith("timemachine."));
+  assert.equal(timemachine.length, 10);
+  for (const [event, info] of timemachine) {
+    assert.ok((m.EVENTS as readonly string[]).includes(event));
+    assert.deepEqual([info.scope, info.needs], ["user", "statistics:read"]);
+  }
+  const channels = protocol.realtime.channels as Record<string, string>;
+  assert.equal(channels["timemachine"], "session");
+  assert.ok((SESSION_CHANNELS as readonly string[]).includes("timemachine"));
+  const sonara = await MockSonara.start();
+  try {
+    assert.ok(!sonara.channels.has("timemachine")); // API keys never reach Time Machine's channel
+  } finally {
+    await sonara.stop();
+  }
+});
+
 test("migration_adapters are checked offline like the server checks them", async () => {
   const { checkManifest } = await import("../src/manifest.js");
   type M = Parameters<typeof checkManifest>[0];
