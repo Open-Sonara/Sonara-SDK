@@ -13,6 +13,8 @@ status, page = disk.list({"root": "/music"}, prefix="Albums/")
 status, headers, data = disk.read({"root": "/music"}, "Albums/a.flac", start=0, end=1023)
 status, written = disk.write({"root": "/music"}, "Albums/b.flac", b"...")   # signed PUT with size and SHA-256
 module.storage_provider("memory", MemoryStorage(), name="Memory")  # an in-memory adapter for tests
+result = harness.blend("calm_evening")                         # a Blend extension, with a made-up request
+assert result.status == 200 and not result.problems, result.problems   # Sonara would use the answer
 
 with MockSonara() as sonara:               # a real HTTP server on localhost
     sonara.tracks.append({"id": "t1", "title": "Song", "artists": [{"name": "A"}]})
@@ -33,6 +35,8 @@ import socket
 import threading
 import time
 import uuid
+import zlib
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.parser import BytesParser
 from email.policy import HTTP
@@ -40,14 +44,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self
 from urllib.parse import parse_qs, urlencode
 
+from sonara_sdk import blend as blends
 from sonara_sdk import storage as store
 from sonara_sdk.module import PREFIX, Module, sign
 from sonara_sdk.socket import CLOSE, PING, PONG, TEXT, FrameReader, MessageAssembler, accept_key, encode_frame
 
 CHANNELS = ("playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration",
-            "vault", "timemachine")  # fmt: skip
+            "vault", "timemachine", "blend")  # fmt: skip
 # Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's events).
-SESSION_CHANNELS = ("migration", "vault", "timemachine")
+SESSION_CHANNELS = ("migration", "vault", "timemachine", "blend")
 REPLAY = 200  # like Sonara: the last 200 events can be replayed
 
 
@@ -120,6 +125,29 @@ class SonaraHarness:
         :meth:`Module.handle_stream`)."""
         return StorageHarness(self, key)
 
+    def blend(self, key: str, request: dict[str, Any] | None = None, *, config: dict[str, Any] | None = None,
+              user_id: str | None = None, **sample: Any) -> BlendResult:  # fmt: skip
+        """Call the Blend extension registered as ``key`` as Sonara does (``POST /sonara/v1/blend/<key>/<operation>``)
+        and check its answer like Sonara (:func:`sonara_sdk.blend.answer_problems`). Without ``request``, a made-up one
+        of the extension's kind (:func:`sonara_sdk.blend.sample_request`; ``sample`` passes ``participants``,
+        ``recordings``, ``mode``…) with ``config``: the fields' defaults, then what is given. A ``taste_profile`` is
+        asked about ``user_id`` (``u1`` by default), as Sonara sends the person's id."""
+        spec = next((s for s in self.module.blend_manifest() if s["key"] == key), None)
+        if spec is None:
+            raise KeyError(f"no Blend extension {key!r} is registered")
+        kind = spec["kind"]
+        if request is None:
+            given = {
+                name: f["default"] for name, f in (spec.get("fields") or {}).items() if f.get("default") is not None
+            }
+            request = blends.sample_request(kind, config={**given, **(config or {})}, **sample)
+        if kind == blends.PERSONAL and user_id is None:
+            user_id = "u1"
+        status, body = self.call("POST", blends.PATH.format(key=key, operation=blends.KINDS[kind]), request,
+                                 user_id=user_id)  # fmt: skip
+        problems = blends.answer_problems(request, body) if status == 200 else [f"HTTP {status}: {body}"]
+        return BlendResult(status, body, request, problems)
+
     def automation(self, action: str, config: dict[str, Any] | None = None, *, dry_run: bool = False,
                    test: bool | None = None, user_id: str | None = "u1", scope: str = "personal",
                    execution_id: str | None = None, attempt: int = 1) -> dict[str, Any]:  # fmt: skip
@@ -132,6 +160,17 @@ class SonaraHarness:
                                                                             "context": context}, user_id=user_id)  # fmt: skip
         assert status in (200, 404), data
         return data
+
+
+@dataclass
+class BlendResult:
+    """A Blend extension's answer to one call (``status``, ``body``), the request it got, and what Sonara would refuse
+    in the answer (``problems``; empty: Sonara would use it)."""
+
+    status: int
+    body: dict[str, Any]
+    request: dict[str, Any]
+    problems: list[str] = field(default_factory=list)
 
 
 class StorageHarness:
@@ -282,6 +321,18 @@ class MemoryStorage:
         if key not in self.objects:
             raise store.ObjectNotFound(f"{key} doesn't exist.")
         return self.objects[key][0]
+
+
+def solid_png(size: int = 256, color: str = "#1d4ed8") -> bytes:
+    """A square PNG of one color (``#rrggbb``), for testing covers (``artwork`` extensions) without an image library."""
+    rgb = bytes.fromhex(color.removeprefix("#"))
+    raw = b"".join(b"\x00" + rgb * size for _ in range(size))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
+    header = size.to_bytes(4, "big") * 2 + bytes((8, 2, 0, 0, 0))  # 8 bits, RGB
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
 def _error(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:

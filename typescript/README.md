@@ -4,8 +4,8 @@ The TypeScript and JavaScript SDK for [Sonara](https://github.com/Open-Sonara/So
 
 | Import | Runs in | What it is for |
 |--------|---------|----------------|
-| `sonara-sdk` | Node 20+ and browsers | `SonaraClient` (REST API, typed errors, retries), `events()` (server-sent events with resume), `ui` blocks, manifest types and `checkManifest` |
-| `sonara-sdk/module` | Node | `Module`: signature checks, hooks, health, declarative UI pages, slots, seek bar markers, context actions, provider and recognition operations (`audioClip(request)` for modules granted `recognition:audio`), custom component files (`assetsFromFolder`, `assetsDir`), and an HTTP server |
+| `sonara-sdk` | Node 20+ and browsers | `SonaraClient` (REST API, typed errors, retries), `events()` (server-sent events with resume), `ui` blocks, manifest types and `checkManifest`, Sonara Blend's request and answer types and `blendAnswerProblems` |
+| `sonara-sdk/module` | Node | `Module`: signature checks, hooks, health, declarative UI pages, slots, seek bar markers, context actions, provider and recognition operations (`audioClip(request)` for modules granted `recognition:audio`), Sonara Blend extensions (`blendExtension`), custom component files (`assetsFromFolder`, `assetsDir`), and an HTTP server |
 | `sonara-sdk/component` | Browsers, inside a custom component's frame | `connect()`: the bridge between a custom component and Sonara, with types for every message |
 | `component.js` | Browsers, as a classic `<script>` | The same bridge with no build step: `window.SonaraComponent.connect(handlers)` |
 | `sonara-sdk/socket` | Node | `socketEvents()` and `SonaraSocket`: the real-time WebSocket with resume, no dependencies |
@@ -173,6 +173,38 @@ await sonara.clearVersionTypes(trackId); // withdraw everything the module said 
 
 `checkManifest()` and `checkVersionTypes()` check `version_types` like the server. `MockSonara` answers the suggestions endpoint: `activeVersionTypes` limits the slugs it accepts, and `versionTypes` keeps what the module said about each track. The versions events modules can subscribe to are `track.alternative_imported`, `track.original_discovered`, `track.alternative_version_discovered`, `track.relationship_established` and `track.relationship_review_requested`.
 
+## Sonara Blend extensions
+
+A Blend is a shared playlist made from several people's taste (Sonara 1.14.0 and later). A module granted `blend:extend` can add to Blends: a compatibility score, a way of ranking a Blend's tracks, a rule that keeps tracks out, a way of counting votes, statistics cards, challenge questions, a cover, or a person's taste from somewhere Sonara doesn't see. Declare each extension with `module.blendExtension()`, which answers Sonara's calls; `blendManifest()` builds the manifest's `blend_extensions`:
+
+```ts
+import { Module } from "sonara-sdk/module";
+
+const module = new Module("community.example.calm");
+module.blendExtension("calm_evening", {
+  kind: "strategy", label: "Calm evening",
+  fields: { most: { type: "number", title: "Highest energy", default: 0.5, minimum: 0, maximum: 1 } },
+}, (request) => {
+  const scores: Record<string, number> = {};
+  for (const recording of request.recordings) { // the tracks the playlist may be chosen from
+    const weights = Object.values(recording.weights); // how much each person may like it, 0 to 1
+    const liked = weights.reduce((a, b) => a + b, 0) / Math.max(1, weights.length);
+    const calm = (recording.sound.energy ?? 0.5) <= Number(request.config["most"]);
+    scores[recording.ref] = Math.round(liked * (calm ? 1 : 0.3) * 1000) / 1000;
+  }
+  return { scores }; // 0 to 1 for each recording ref
+});
+
+const manifest = { ...rest, minimum_sonara_version: "1.14.0", permissions: ["blend:extend"], blend_extensions: module.blendManifest() };
+```
+
+- **Kinds.** Each kind has one call, `POST /sonara/v1/blend/<key>/<operation>`, signed like every request: `compatibility` (`score`: `overall`, `categories`, `pairs`), `strategy` (`rank`: `scores`), `rule` (`filter`: `exclude`), `voting` (`decide`: `keep`), `statistics` (`cards`: up to 12 cards), `challenge` (`questions`: up to 20, each with 2 to 6 options) and `artwork` (`draw`: a square PNG of 256 to 2048 pixels; the handler may return its bytes). Whoever may change a Blend's rules picks these per Blend and fills in `fields` (the request's `config`, defaults included; never secret). A Blend uses at most one compatibility, strategy, voting and artwork extension. A `taste_profile` (`profile`) is different: each person turns it on for themselves, its request is only `{ version: 1, kind: "taste_profile" }`, the person's id is `context.userId` (the handler's second argument, from the `X-Sonara-User` header), and it has no `fields` (put its settings in a settings panel). It answers weighted `artists` and `genres` (by Sonara id, MusicBrainz id or name), `decades`, `languages` and `moods`.
+- **What is sent.** Only participants who turned on "Modules" in their Blend choices, which is off by default. Compatibility also needs their "Compatibility" switch, statistics their "Statistics" switch, and challenges "Statistics" and "Attribution"; anonymous participants are never in a challenge. Guests can't turn "Modules" on, so they are never sent. No names, accounts or roles, no titles, no numbers of plays, and nothing about which Blend it is (its name, id or size); only its type and mode. Tastes are proportions from 0 to 1. People, recordings, artists and albums are references (`m1`, `r1`, `a1`, `b1`) that mean something in one request only: don't store them or link them across calls. Measured sound is rounded (tempo to 5 BPM, loudness to 2 dB, the rest to a tenth), and so is how sure Sonara is about each person's taste. `BLEND_SWITCHES`, `BLEND_PARTS` and `BLEND_TOP` say who and what each kind gets.
+- **Answers.** Sonara waits `timeout_ms` (500 to 10,000, 5,000 by default), reads at most 300 KB of JSON (1 MB for a cover) and reads answers strictly: a number in quotes isn't a number, references must be the request's, and fields it doesn't know are ignored. When anything doesn't fit, or the module fails or is too slow, Sonara uses none of the answer: the Blend is made without the extension and shows that it didn't answer. `blendAnswerProblems(request, answer)` tells you what Sonara would refuse, and the module logs it as a warning before sending the answer. Sonara puts in the names and titles an answer points at (`member`, `recording`) when somebody looks, as far as that person may see them, and draws covers again, keeping only the pixels.
+- **Rules.** Up to 16 extensions, each with a `key` (2–32 lower-case letters, digits and `_`, starting with a letter), a `kind`, a `label` (up to 60 characters), an optional `description` (up to 300) and up to 10 `fields` (`string`, `integer`, `number` or `boolean`). The section needs `blend:extend` and the other way round, and static modules can't have it. `checkManifest()` checks it like the server.
+
+`BlendRequests` and `BlendAnswers` type every kind's request and answer (the handler's are typed from its `kind`), and `sampleBlendRequest(kind)` builds a request with made-up references to test with. `harness.blend(key)` calls an extension as Sonara does and checks its answer.
+
 ## Slots and seek bar markers
 
 A slot item puts content in one of the web app's places: Home, an album, artist or playlist page, track details, Now Playing, the player bar. Sonara asks for it with the place's context as a query parameter, which arrives in `request.query`:
@@ -237,6 +269,8 @@ await harness.hook("track.discovered", { track_id: "t1" });
 const page = await harness.ui("/cards/status");
 const facts = await harness.ui("/slots/pressings", undefined, { album_id: "a1" }); // the query is signed with the path
 const file = await harness.asset("index.html");                                    // { status, headers, body } from assetsDir
+const blend = await harness.blend("calm_evening"); // a Blend extension, with a made-up request of its kind and its fields' defaults
+assert.deepEqual(blend.problems, []);              // what Sonara would refuse in the answer
 
 const sonara = await MockSonara.start();               // or MockSonara.start({ heartbeatS, reconnectMs })
 sonara.tracks.push({ id: "t1", title: "Song", artists: [{ name: "A" }] });
@@ -246,7 +280,7 @@ sonara.dropConnections();                              // test reconnecting (sin
 await sonara.stop();
 ```
 
-`SonaraHarness.create()` shares a secret with the module first (its own when it has one), then activates it with a signed request. `MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`), analysis results (`sonara.analysis`) and version type suggestions (`sonara.versionTypes`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
+`SonaraHarness.create()` shares a secret with the module first (its own when it has one), then activates it with a signed request. `harness.blend(key, request?, options?)` takes `sampleBlendRequest()`'s options (`participants`, `recordings`, `length`, `count`, `size`, `colors`, `config`…); a `taste_profile` is asked about `"u1"` unless you pass `userId`. `solidPng(size, color)` makes a PNG to test covers with. `MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`), analysis results (`sonara.analysis`) and version type suggestions (`sonara.versionTypes`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
 
 ## Development
 

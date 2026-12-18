@@ -4,7 +4,7 @@ The official software development kits for [Sonara](https://github.com/Open-Sona
 
 | Folder | What it is |
 |--------|------------|
-| [python/](python) | `sonara-sdk` for Python 3.11+: API client, events, module toolkit (storage adapters included), UI blocks, manifest checks, JSON logging, test harness, mock server, and the `sonara-registry` tool for module directories |
+| [python/](python) | `sonara-sdk` for Python 3.11+: API client, events, module toolkit (storage adapters and Sonara Blend extensions included), UI blocks, manifest checks, JSON logging, test harness, mock server, and the `sonara-registry` tool for module directories |
 | [typescript/](typescript) | `sonara-sdk` for Node 20+ (the API client and events also work in browsers): the same pieces, with no runtime dependencies, plus the bridge that custom components use to talk to Sonara (`sonara-sdk/component`, or `component.js` as a classic script) |
 | [protocol/](protocol) | `module-protocol-v1.json`, a machine-readable description of the module protocol, copied from Sonara. Both SDKs test their constants against it. |
 
@@ -42,7 +42,7 @@ python scripts/sync_protocol.py          # downloads the current file from Open-
 
 Then run the tests. Anything that fails is what the SDKs need to catch up on.
 
-SDK 1.1 speaks the storage adapter calls of Sonara Storage (Sonara Phase 31): a module serves `storage.providers` from its manifest, and Sonara keeps media on it. Older Sonara servers refuse manifests with a `storage` section. It also knows Sonara's recording versions (Sonara Phase 33, Sonara 1.5.0): the `versions:write` permission, the manifest's `version_types` and suggesting version types for tracks, which servers before 1.5.0 refuse.
+SDK 1.1 speaks the storage adapter calls of Sonara Storage (Sonara Phase 31): a module serves `storage.providers` from its manifest, and Sonara keeps media on it. Older Sonara servers refuse manifests with a `storage` section. It also knows Sonara's recording versions (Sonara Phase 33, Sonara 1.5.0): the `versions:write` permission, the manifest's `version_types` and suggesting version types for tracks, which servers before 1.5.0 refuse. And it answers Sonara Blend's calls (Sonara Phase 42, Sonara 1.14.0): the `blend:extend` permission and the manifest's `blend_extensions`, which servers before 1.14.0 refuse, so such modules set `minimum_sonara_version` to 1.14.0.
 
 ## Development
 

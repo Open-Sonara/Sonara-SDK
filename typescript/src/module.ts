@@ -32,6 +32,10 @@
  * Storage adapters: `storageProvider()` registers an object store Sonara can keep media in (list, head, ranged
  * reads, verified uploads, copy, delete, usage); see `storage.ts`. Its calls stream, so plug `handleStorage()` into
  * other frameworks (`handleRaw()` works too, with whole bodies in memory).
+ *
+ * Sonara Blend: `blendExtension()` declares what the module adds to Blends (compatibility scores, playlist strategies
+ * and rules, voting, statistics cards, challenge questions, covers, a person's taste profile) and answers Sonara's
+ * calls to it; `blendManifest()` lists the declarations. See `blend.ts`.
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -39,6 +43,10 @@ import { once } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 import { readAsset } from "./assets.js";
+import {
+  blendAnswerProblems, blendExtensionSpec, pngAnswer, type BlendContext, type BlendHandler, type BlendRequest,
+} from "./blend.js";
+import { BLEND_KINDS, type BlendExtension, type BlendKind } from "./manifest.js";
 import {
   ActionError, actionAnswer, automationContext, type ActionRequest, type Automation, type AutomationAction,
   type AutomationTrigger,
@@ -204,6 +212,7 @@ export class Module {
   private readonly automationActions = new Map<string, { spec: AutomationAction; handler: ActionHandler }>();
   private readonly automationTriggers = new Map<string, AutomationTrigger>();
   private readonly storage = new Map<string, RegisteredProvider>();
+  private readonly blend = new Map<string, { spec: BlendExtension; handler: BlendHandler }>();
   private identify: Handler | null = null;
   private healthCheck: (() => Awaitable<Record<string, unknown>>) | null = null;
   private readonly activated: ((body: Record<string, unknown>) => Awaitable<unknown>)[] = [];
@@ -317,6 +326,25 @@ export class Module {
   handleStorage(method: string, path: string, headers: Record<string, string | string[] | undefined>, body: RequestBody): Promise<StorageResponse> {
     const verifier = (m: string, p: string, signed: Uint8Array) => this.secret !== null && verify(this.secret, headers, m, p, signed);
     return handleStorage(this.storage, verifier, method, path, headers, body);
+  }
+
+  /**
+   * Declare a Blend extension (the manifest's `blend_extensions`, permission `blend:extend`) and answer Sonara's calls
+   * to it: `POST /sonara/v1/blend/<key>/<operation>`, the operation following from `kind` (`BLEND_KINDS`). `fields` is
+   * the form a Blend's owner fills in (like `config_schema`, never secret; a `taste_profile` has none), and Sonara
+   * waits `timeout_ms` (500-10,000, 5,000 by default). The handler gets the request as Sonara sent it and a context
+   * with `userId` (the person a `taste_profile` is about); an `artwork` handler may return the PNG's bytes. An answer
+   * Sonara would refuse is logged here with the reasons (`blendAnswerProblems()`) and sent anyway: Sonara drops it and
+   * does without the extension.
+   */
+  blendExtension<K extends BlendKind>(key: string, spec: Omit<BlendExtension, "key" | "kind"> & { kind: K }, handler: BlendHandler<K>): this {
+    this.blend.set(key, { spec: blendExtensionSpec(key, spec), handler: handler as unknown as BlendHandler });
+    return this;
+  }
+
+  /** The manifest's `blend_extensions` section (needs the `blend:extend` permission and Sonara 1.14.0 or later). */
+  blendManifest(): BlendExtension[] {
+    return [...this.blend.values()].map(({ spec }) => ({ ...spec, ...(spec.fields ? { fields: { ...spec.fields } } : {}) }));
   }
 
   recognize(fn: Handler): this {
@@ -474,6 +502,7 @@ export class Module {
       return handler ? { status: 200, body: await handler(request) } : { status: 404, body: { error: "not supported" } };
     }
     if (route.startsWith("/automation/actions/") && method === "POST") return this.automation(request, route.slice("/automation/actions/".length));
+    if (route.startsWith("/blend/") && method === "POST") return this.blendCall(request, route.slice("/blend/".length));
     if (route === "/recognition/identify" && method === "POST") {
       return this.identify ? { status: 200, body: await this.identify(request) } : { status: 404, body: { error: "not supported" } };
     }
@@ -498,6 +527,22 @@ export class Module {
       if (error instanceof ActionError) return { status: 200, body: error.toJSON() };
       throw error;
     }
+  }
+
+  private async blendCall(request: ModuleRequest, rest: string): Promise<ModuleResponse> {
+    const at = rest.indexOf("/");
+    const [key, operation] = at < 0 ? [rest, ""] : [rest.slice(0, at), rest.slice(at + 1)];
+    const found = this.blend.get(key);
+    if (!found) return { status: 404, body: { error: "no such Blend extension" } };
+    const kind = found.spec.kind;
+    if (operation !== BLEND_KINDS[kind]) return { status: 404, body: { error: "not supported" } };
+    const context: BlendContext = { key, kind, userId: request.userId, headers: request.headers };
+    const result = await found.handler(request.body as unknown as BlendRequest, context);
+    const answer = result instanceof Uint8Array && kind === "artwork" ? pngAnswer(result) : (result ?? {});
+    const problems = blendAnswerProblems({ ...request.body, kind }, answer);
+    if (problems.length)
+      console.warn(JSON.stringify({ level: "warning", message: `Sonara will drop this answer of Blend extension ${key}`, problems: problems.slice(0, 5) }));
+    return { status: 200, body: answer };
   }
 
   /** Run a small HTTP server (Node's `http` module). */

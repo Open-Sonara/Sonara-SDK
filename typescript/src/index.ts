@@ -12,8 +12,12 @@
  *   and `storageRequestHeader`; modules register adapters with `sonara-sdk/module` (`storageProvider`).
  * - Recording versions: `checkVersionTypes`, the `VersionType` type and the rules of the manifest's `version_types`;
  *   modules suggest version types for tracks with `SonaraClient.setVersionTypes()` (`versions:write`).
+ * - Sonara Blend: the types of each kind of extension's request and answer, `sampleBlendRequest`,
+ *   `blendAnswerProblems` (what Sonara would refuse in an answer), `pngAnswer` and the rules of the manifest's
+ *   `blend_extensions`; modules answer Blend calls with `sonara-sdk/module` (`blendExtension`).
  * - `sonara-sdk/module`: everything a module service needs (Node): signatures, hooks, health, UI pages, slots,
- *   markers, actions, provider and recognition operations, storage adapters, component files, and an HTTP server.
+ *   markers, actions, provider and recognition operations, storage adapters, Blend extensions, component files, and
+ *   an HTTP server.
  * - `sonara-sdk/component`: the bridge between a custom component and Sonara (browser, inside the component's frame).
  * - `sonara-sdk/testing`: a mock Sonara server (REST, server-sent events, WebSocket) and a harness that calls a module
  *   as Sonara would (Node).
@@ -65,6 +69,24 @@ export {
   checkVersionTypes, cleanKeywords,
 } from "./versions.js";
 export type { VersionType, VersionTypeCategory } from "./versions.js";
+
+export {
+  BLEND_EXTENSION_KEY, BLEND_EXTENSION_KEYS, BLEND_KINDS, BLEND_LIMITS, BLEND_PATH, BLEND_PERMISSION, BLEND_PERSONAL_KIND,
+  BLEND_TIMEOUT_MS,
+} from "./manifest.js";
+export type { BlendExtension, BlendKind } from "./manifest.js";
+export {
+  BLEND_ANSWER_LIMITS, BLEND_BLEND_FIELDS, BLEND_CARD_FIELDS, BLEND_COMPATIBILITY_CATEGORIES, BLEND_IMAGE_SIZES,
+  BLEND_KIND_REQUEST_FIELDS, BLEND_KNOWN_FIELDS, BLEND_MODES, BLEND_ONE_PER_BLEND, BLEND_OPTION_FIELDS, BLEND_PAIR_FIELDS,
+  BLEND_PARTICIPANT_FIELDS, BLEND_PARTS, BLEND_QUESTION_FIELDS, BLEND_RECORDING_FIELDS, BLEND_REQUEST_FIELDS,
+  BLEND_RESPONSE_FIELDS, BLEND_SWITCHES, BLEND_TASTE_PROFILE_REQUEST_FIELDS, BLEND_TOP, BLEND_TYPES, BLEND_VERSION,
+  BLEND_VOTED_RECORDING_FIELDS, BLEND_VOTES, blendAnswerProblems, blendExtensionSpec, pngAnswer, pngSize, sampleBlendRequest,
+} from "./blend.js";
+export type {
+  BlendAnswers, BlendCard, BlendCategories, BlendContext, BlendHabits, BlendHandler, BlendKnownItem, BlendOption,
+  BlendParticipant, BlendQuestion, BlendRecording, BlendRequest, BlendRequests, BlendScore, BlendSound, BlendVotedRecording,
+  SampleOptions,
+} from "./blend.js";
 
 export const VERSION = "1.1.0";
 export const API_VERSION = "1";

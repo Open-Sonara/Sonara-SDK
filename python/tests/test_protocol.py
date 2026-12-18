@@ -314,6 +314,67 @@ def test_timemachine_events_and_channel() -> None:
     assert "timemachine" not in MockSonara().channels  # API keys never reach Time Machine's channel
 
 
+def test_blend_events_channel_and_section() -> None:
+    """Sonara Blend (Phase 42): fourteen events about Blends people are in (playlists:read), the session-only channel,
+    the blend:extend permission and the blend_extensions section with its calls."""
+    from sonara_sdk import blend
+    from sonara_sdk import manifest as m
+    from sonara_sdk.testing import SESSION_CHANNELS, MockSonara
+
+    events = ["blend.created", "blend.member_joined", "blend.member_left", "blend.refreshed",
+              "blend.generation_failed", "blend.track_suggested", "blend.track_approved", "blend.shared_favorite",
+              "blend.compatibility_reached", "blend.discovery_liked", "blend.track_unavailable",
+              "blend.track_available", "blend.milestone_reached", "blend.recap_ready"]  # fmt: skip
+    assert [e for e in PROTOCOL["events"] if e.startswith("blend.")] == events
+    assert set(events) <= EVENTS
+    assert {e: (PROTOCOL["events"][e]["scope"], PROTOCOL["events"][e]["needs"]) for e in events} == dict.fromkeys(
+        events, ("user", "playlists:read")
+    )
+    assert PROTOCOL["realtime"]["channels"]["blend"] == "session" and "blend" in SESSION_CHANNELS
+    assert "blend" not in MockSonara().channels  # API keys never reach Blend's channel
+    section = PROTOCOL["blend_extensions"]
+    assert section["needs"] == m.BLEND_PERMISSION == blend.PERMISSION and m.BLEND_PERMISSION in PERMISSIONS
+    assert section["version"] == blend.VERSION
+    assert list(section["keys"]) == list(m.BLEND_EXTENSION_KEYS)
+    assert section["key_pattern"] == m.BLEND_EXTENSION_KEY.pattern
+    assert list(section["field_types"]) == list(m.CONFIG_FIELD_TYPES)
+    assert (section["max_extensions"], section["max_fields"]) == (m.MAX_BLEND_EXTENSIONS, m.MAX_BLEND_EXTENSION_FIELDS)
+    timeout = section["timeout_ms"]
+    assert (timeout["minimum"], timeout["maximum"], timeout["default"]) == m.BLEND_TIMEOUT_MS
+    assert section["path"] == PROTOCOL["request_prefix"] + m.BLEND_PATH
+    assert list(section["request_fields"]) == list(blend.REQUEST_FIELDS)
+    assert list(section["blend_fields"]) == list(blend.BLEND_FIELDS)
+    assert list(section["one_per_blend"]) == list(blend.ONE_PER_BLEND)
+    kinds = section["kinds"]
+    assert {k: v["operation"] for k, v in kinds.items()} == m.BLEND_KINDS
+    assert {k: tuple(v["request"]) for k, v in kinds.items()} == blend.KIND_REQUEST_FIELDS
+    assert {k: tuple(v["response"]) for k, v in kinds.items()} == blend.RESPONSE_FIELDS
+    personal = kinds[m.BLEND_PERSONAL_KIND]
+    assert personal["personal"] is True and tuple(personal["request_fields"]) == blend.TASTE_PROFILE_REQUEST_FIELDS
+    assert tuple(personal["item_fields"]) == blend.KNOWN_FIELDS and personal["header"].startswith("X-Sonara-User")
+    assert [k for k, v in kinds.items() if v.get("personal")] == [blend.PERSONAL]
+    assert list(kinds["compatibility"]["categories"]) == list(blend.COMPATIBILITY_CATEGORIES)
+    assert tuple(kinds["compatibility"]["pair_fields"]) == blend.PAIR_FIELDS
+    assert list(kinds["voting"]["votes"]) == list(blend.VOTES)
+    assert tuple(kinds["voting"]["recording_fields"]) == blend.VOTED_RECORDING_FIELDS
+    assert (tuple(kinds["statistics"]["card_fields"]), kinds["statistics"]["max_cards"]) == (
+        blend.CARD_FIELDS, blend.MAX_CARDS)  # fmt: skip
+    challenge = kinds["challenge"]
+    assert (tuple(challenge["question_fields"]), challenge["max_options"], challenge["max_questions"]) == (
+        blend.QUESTION_FIELDS, blend.MAX_OPTIONS, blend.MAX_QUESTIONS)  # fmt: skip
+    artwork = kinds["artwork"]
+    assert (artwork["size"]["minimum"], artwork["size"]["maximum"]) == blend.IMAGE_SIZES
+    assert artwork["max_json_response_bytes"] == blend.MAX_ARTWORK_RESPONSE
+    assert section["max_json_response_bytes"] == blend.MAX_JSON_RESPONSE
+    assert tuple(section["recordings"]["fields"]) == blend.RECORDING_FIELDS
+    assert section["recordings"]["max"] == blend.MAX_RECORDINGS
+    people = section["participants"]
+    assert tuple(people["fields"]) == blend.PARTICIPANT_FIELDS
+    assert {k: tuple(v) for k, v in people["parts"].items()} == blend.PARTS
+    assert people["top"] == blend.TOP
+    assert {k: tuple(v) for k, v in people["switches"].items()} == blend.SWITCHES
+
+
 def test_migration_adapters_checked_offline() -> None:
     from sonara_sdk.manifest import Manifest
 
@@ -402,3 +463,63 @@ def test_migration_adapters_checked_offline() -> None:
     ]
     static = Manifest.from_dict({**base, "runtime": "static", "entrypoint": None, "migration_adapters": [good]})
     assert "migration_adapters: a static module has no service to read sources through" in static.check()
+
+
+def test_blend_extensions_checked_offline() -> None:
+    from sonara_sdk.manifest import Manifest
+
+    base = {"id": "community.example.calm", "name": "Calm", "version": "1.0.0", "entrypoint": "http://calm:8080",
+            "minimum_sonara_version": "1.14.0", "permissions": ["blend:extend"]}  # fmt: skip
+    good = {"key": "calm_evening", "kind": "strategy", "label": "Calm evening",
+            "description": "Rates quiet tracks higher in the evening",
+            "fields": {"most": {"type": "number", "title": "Highest energy", "default": 0.5, "minimum": 0,
+                                "maximum": 1}}, "timeout_ms": 3000}  # fmt: skip
+    profile = {"key": "listening_elsewhere", "kind": "taste_profile", "label": "Listening elsewhere"}
+    assert Manifest.from_dict({**base, "blend_extensions": [good, profile]}).check() == []
+    assert Manifest.from_dict(base).check() == ["permissions: blend:extend needs blend_extensions"]
+    problems = Manifest.from_dict(
+        {**base, "permissions": [], "blend_extensions": [good, {**good, "key": " calm_evening "}]}
+    ).check()
+    assert problems == ["blend_extensions need the blend:extend permission", "blend_extensions: a key is used twice"]
+    bad = Manifest.from_dict(
+        {
+            **base,
+            "blend_extensions": [
+                {"key": "Calm", "kind": "cards", "label": " ", "description": "x" * 301, "extra": 1,
+                 "fields": {"Most": {"type": "float", "title": "Most"}, "token": {"type": "string", "title": "Token",
+                                                                                   "secret": True}},
+                 "timeout_ms": 20_000},
+                {"key": "mine", "kind": "taste_profile", "label": "Mine", "fields": {"x": {"type": "string",
+                                                                                          "title": "X"}}},
+                {"key": "slow", "kind": "rule", "label": "Slow", "timeout_ms": None, "fields": None},
+                {"key": "half", "kind": "voting", "label": "Half", "timeout_ms": 499.5},
+            ],
+        }
+    ).check()  # fmt: skip
+    assert set(bad) == {
+        "blend_extensions[0]: unknown field extra",
+        "blend_extensions[0].key: 2-32 lower case letters, digits and _, starting with a letter",
+        "blend_extensions[0].kind: one of compatibility, taste_profile, strategy, rule, voting, statistics, challenge, "
+        "artwork",
+        "blend_extensions[0].label: 1-60 characters",
+        "blend_extensions[0].description: at most 300 characters",
+        "blend_extensions[0].fields.Most: lower case letters, digits and _",
+        "blend_extensions[0].fields.Most.type: one of string, integer, number, boolean",
+        "blend_extensions[0].fields.token: a Blend's settings are never secret (use config_schema)",
+        "blend_extensions[0].timeout_ms: 500-10000 milliseconds",
+        "blend_extensions[1]: a taste_profile has no fields (people's settings belong in a settings panel)",
+        "blend_extensions[2].fields: an object of at most 10 settings",
+        "blend_extensions[2].timeout_ms: 500-10000 milliseconds",
+        "blend_extensions[3].timeout_ms: 500-10000 milliseconds",
+    }
+    many = [{**good, "key": f"strategy_{i}", "fields": {f"f{n}": {"type": "number", "title": "F"} for n in range(11)}}
+            for i in range(17)]  # fmt: skip
+    problems = Manifest.from_dict({**base, "blend_extensions": many}).check()
+    assert "blend_extensions: at most 16" in problems
+    assert "blend_extensions[0].fields: an object of at most 10 settings" in problems
+    assert Manifest.from_dict({**base, "blend_extensions": {"calm": good}}).check() == [
+        "blend_extensions: a list of extensions"
+    ]
+    static = Manifest.from_dict({**base, "runtime": "static", "entrypoint": None, "permissions": ["ui:custom_code"],
+                                 "blend_extensions": [good]})  # fmt: skip
+    assert "blend_extensions: a static module has no service to ask" in static.check()

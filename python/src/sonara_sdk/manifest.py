@@ -1,8 +1,8 @@
 """Building and checking module manifests before registering them with Sonara.
 
 The server validates manifests strictly (``POST /api/v1/modules/validate`` gives the full report); :meth:`check`
-catches the common mistakes offline, the ``automation``, ``storage``, ``version_types``, ``watch_targets`` and
-``migration_adapters`` sections included.
+catches the common mistakes offline, the ``automation``, ``storage``, ``version_types``, ``watch_targets``,
+``migration_adapters`` and ``blend_extensions`` sections included.
 :func:`assets_from_folder` builds the ``assets`` section for custom components from a local folder.
 """
 
@@ -21,7 +21,7 @@ PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
                "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload",
                "analysis:write", "notifications:read", "automation:triggers", "automation:actions",
-               "storage:adapter", "versions:write", "watch:targets", "migration:adapter"}  # fmt: skip
+               "storage:adapter", "versions:write", "watch:targets", "migration:adapter", "blend:extend"}  # fmt: skip
 # Scopes only a module's service key gets (personal API keys can't use the endpoints behind them).
 MODULE_ONLY_SCOPES = ("analysis:write", "automation:events", "versions:write")
 CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
@@ -94,7 +94,12 @@ EVENTS = {"track.discovered", "track.imported", "track.identification_requested"
           "timemachine.forgotten_favorite_discovered", "timemachine.era_detected", "timemachine.chapter_created",
           "timemachine.milestone_discovered", "timemachine.historical_mix_generated",
           "timemachine.historical_recording_missing", "timemachine.history_import_completed",
-          "timemachine.memory_rediscovered"}  # fmt: skip
+          "timemachine.memory_rediscovered",
+          # Sonara Blend (Phase 42): one copy for each person in the Blend, ids, codes, days and counts only
+          "blend.created", "blend.member_joined", "blend.member_left", "blend.refreshed", "blend.generation_failed",
+          "blend.track_suggested", "blend.track_approved", "blend.shared_favorite", "blend.compatibility_reached",
+          "blend.discovery_liked", "blend.track_unavailable", "blend.track_available", "blend.milestone_reached",
+          "blend.recap_ready"}  # fmt: skip
 # static: no service at all, only interface items, custom components and their files.
 RUNTIMES = ("container", "remote", "static")
 # The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.
@@ -219,6 +224,25 @@ MIGRATION_NAME_MAX, MIGRATION_DESCRIPTION_MAX, MIGRATION_REASON_MAX = 80, 300, 3
 MIGRATION_VERSIONS_MAX, MIGRATION_LIMITATION_MAX = 200, 300
 MIGRATION_ADAPTER_MAX = 160  # "module:<module id>:<key>"
 MIGRATION_TIMEOUT_S, MIGRATION_MAX_JSON_RESPONSE = 30, 1_000_000
+# Sonara Blend (Phase 42): the manifest's "blend_extensions", what the module adds to Blends (shared playlists made from
+# several people's taste). Needs the blend:extend permission (and the other way round); never on static modules. Each
+# extension has one kind, and each kind one operation (BLEND_KINDS): Sonara calls POST /sonara/v1/blend/<key>/<operation>,
+# signed, from background jobs only, and waits timeout_ms (500-10000, 5000 by default). "fields" is the form a Blend's
+# owner fills in (like config_schema, never secret: the values are kept with the Blend's settings and sent as "config");
+# a taste_profile has none, as each person turns it on for themselves. What is sent and what may come back:
+# sonara_sdk.blend.
+BLEND_PERMISSION = "blend:extend"
+BLEND_EXTENSION_KEY = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+BLEND_EXTENSION_KEYS = ("key", "kind", "label", "description", "fields", "timeout_ms")
+BLEND_KINDS: dict[str, str] = {
+    "compatibility": "score", "taste_profile": "profile", "strategy": "rank", "rule": "filter", "voting": "decide",
+    "statistics": "cards", "challenge": "questions", "artwork": "draw",
+}  # fmt: skip
+BLEND_PERSONAL_KIND = "taste_profile"  # no fields: each person turns it on for themselves
+MAX_BLEND_EXTENSIONS, MAX_BLEND_EXTENSION_FIELDS = 16, 10
+BLEND_LABEL_MAX, BLEND_DESCRIPTION_MAX = 60, 300
+BLEND_TIMEOUT_MS = (500, 10_000, 5_000)  # minimum, maximum, default
+BLEND_PATH = "/blend/{key}/{operation}"  # under /sonara/v1, called by Sonara
 # get_music_videos (provider capability music_videos): videos on these services, which Sonara plays in their own
 # embedded players. Body {track: {title, artists, album, duration_ms, isrc, musicbrainz_recording_id}, limit};
 # answer {videos: [{url, title, channel?, duration_ms?, official?, kind?, confidence?}]}.
@@ -270,6 +294,9 @@ class Manifest:
     # Sonara Migration: [{key, name, description?, scope?, config_schema?, categories, supported_versions?,
     # limitations?}]; needs migration:adapter and the migration_integration capability (see MIGRATION_ADAPTER_KEYS)
     migration_adapters: list[dict[str, Any]] = field(default_factory=list)
+    # Sonara Blend: [{key, kind, label, description?, fields?, timeout_ms?}]; needs blend:extend (see BLEND_EXTENSION_KEYS);
+    # Module.blend_manifest() builds it (sonara_sdk.blend)
+    blend_extensions: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: str | Path) -> Manifest:
@@ -312,7 +339,8 @@ class Manifest:
                 + automation.check(self.automation, self.permissions)
                 + storage.check(self.storage, self.permissions, self.capabilities, self.runtime)
                 + versions.check(self.version_types, self.permissions, self.runtime)
-                + self._watch_target_problems() + self._migration_adapter_problems())  # fmt: skip
+                + self._watch_target_problems() + self._migration_adapter_problems()
+                + self._blend_extension_problems())  # fmt: skip
 
     def _config_problems(self) -> list[str]:
         """``config_schema`` checked like the server checks it (keys, field types, lengths, limits, unknown keys)."""
@@ -442,6 +470,38 @@ class Manifest:
             if len(f"module:{self.id}:{key}") > MIGRATION_ADAPTER_MAX:
                 problems.append(f"{where}.key: 'module:', the module id, ':' and the key together are at most "
                                 f"{MIGRATION_ADAPTER_MAX} characters")  # fmt: skip
+        return problems
+
+    def _blend_extension_problems(self) -> list[str]:
+        """``blend_extensions`` checked like the server checks it: each extension (:func:`_blend_extension_problems`),
+        unique keys, at most 16, the blend:extend permission going together with the section, and never on static
+        modules."""
+        extensions: Any = self.blend_extensions
+        if not extensions:
+            if BLEND_PERMISSION in self.permissions:
+                return [f"permissions: {BLEND_PERMISSION} needs blend_extensions"]
+            return []
+        if not isinstance(extensions, list):
+            return ["blend_extensions: a list of extensions"]
+        problems = []
+        if self.runtime == "static":
+            problems.append("blend_extensions: a static module has no service to ask")
+        if BLEND_PERMISSION not in self.permissions:
+            problems.append(f"blend_extensions need the {BLEND_PERMISSION} permission")
+        if len(extensions) > MAX_BLEND_EXTENSIONS:
+            problems.append(f"blend_extensions: at most {MAX_BLEND_EXTENSIONS}")
+        seen: set[str] = set()
+        for i, spec in enumerate(extensions):
+            where = f"blend_extensions[{i}]"
+            if not isinstance(spec, dict):
+                problems.append(f"{where}: an object with key, kind and label")
+                continue
+            problems += _blend_extension_problems(where, spec)
+            key = spec.get("key")
+            if isinstance(key, str) and BLEND_EXTENSION_KEY.fullmatch(key.strip()):
+                if key.strip() in seen:
+                    problems.append("blend_extensions: a key is used twice")
+                seen.add(key.strip())
         return problems
 
     def _items(self, group: str) -> list[dict[str, Any]]:
@@ -654,6 +714,50 @@ def _migration_adapter_problems(where: str, spec: dict[str, Any]) -> list[str]:
     problems += [f"{where}.limitations[{n}]: a sentence of at most {MIGRATION_LIMITATION_MAX} characters"
                  for n, item in enumerate(limitations)
                  if not isinstance(item, str) or not 1 <= len(item.strip()) <= MIGRATION_LIMITATION_MAX]  # fmt: skip
+    return problems
+
+
+def _blend_extension_problems(where: str, spec: dict[str, Any]) -> list[str]:
+    """One entry of ``blend_extensions``: what the server's BlendExtensionSpec refuses (texts and field names are
+    trimmed first, as the server trims them; a missing key takes the default, an explicit null doesn't)."""
+    problems = [f"{where}: unknown field {k}" for k in spec if k not in BLEND_EXTENSION_KEYS]
+    key = spec.get("key")
+    if not isinstance(key, str) or not BLEND_EXTENSION_KEY.fullmatch(key.strip()):
+        problems.append(f"{where}.key: 2-32 lower case letters, digits and _, starting with a letter")
+    kind = spec.get("kind")
+    if not isinstance(kind, str) or kind not in BLEND_KINDS:
+        problems.append(f"{where}.kind: one of {', '.join(BLEND_KINDS)}")
+    label = spec.get("label")
+    if not isinstance(label, str) or not 1 <= len(label.strip()) <= BLEND_LABEL_MAX:
+        problems.append(f"{where}.label: 1-{BLEND_LABEL_MAX} characters")
+    description = spec.get("description")
+    if description is not None and (
+        not isinstance(description, str) or len(description.strip()) > BLEND_DESCRIPTION_MAX
+    ):
+        problems.append(f"{where}.description: at most {BLEND_DESCRIPTION_MAX} characters")
+    fields: Any = spec.get("fields", {})
+    if not isinstance(fields, dict) or len(fields) > MAX_BLEND_EXTENSION_FIELDS:
+        problems.append(f"{where}.fields: an object of at most {MAX_BLEND_EXTENSION_FIELDS} settings")
+        fields = {}
+    for name, field_spec in fields.items():
+        at = f"{where}.fields.{name}"
+        if not isinstance(name, str) or not CONFIG_KEY.fullmatch(name.strip()):
+            problems.append(f"{at}: lower case letters, digits and _")
+        if not isinstance(field_spec, dict):
+            problems.append(f"{at}: an object with type and title")
+            continue
+        problems += _config_field_problems(at, field_spec)
+        if field_spec.get("secret") is True:
+            problems.append(f"{at}: a Blend's settings are never secret (use config_schema)")
+    if kind == BLEND_PERSONAL_KIND and fields:
+        problems.append(f"{where}: a taste_profile has no fields (people's settings belong in a settings panel)")
+    timeout = spec.get("timeout_ms", BLEND_TIMEOUT_MS[2])
+    if (
+        not _number(timeout)
+        or not float(timeout).is_integer()
+        or not BLEND_TIMEOUT_MS[0] <= timeout <= BLEND_TIMEOUT_MS[1]
+    ):
+        problems.append(f"{where}.timeout_ms: {BLEND_TIMEOUT_MS[0]}-{BLEND_TIMEOUT_MS[1]} milliseconds")
     return problems
 
 

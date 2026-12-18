@@ -12,6 +12,8 @@
  * const range = await disk.read({ root: "/music" }, "Albums/a.flac", 0, 1023); // { status, headers, data }
  * await disk.write({ root: "/music" }, "Albums/b.flac", bytes); // a signed PUT with size and SHA-256
  * module.storageProvider("memory", { name: "Memory" }, new MemoryStorage()); // an in-memory adapter for tests
+ * const blend = await harness.blend("calm_evening");      // a Blend extension, with a made-up request of its kind
+ * assert.deepEqual(blend.problems, []);                    // what Sonara would refuse in the answer
  *
  * const sonara = await MockSonara.start();                 // a real HTTP server on localhost
  * sonara.tracks.push({ id: "t1", title: "Song", artists: [{ name: "A" }] });
@@ -27,9 +29,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
+import { deflateSync } from "node:zlib";
 
 import { AUTOMATION_MAX_PAYLOAD_BYTES, AUTOMATION_RESERVED_PAYLOAD_KEYS } from "./automation.js";
+import { blendAnswerProblems, sampleBlendRequest, type BlendRequest, type SampleOptions } from "./blend.js";
 import type { Track, VersionTypeAssignment } from "./client.js";
+import { BLEND_KINDS, BLEND_PERSONAL_KIND } from "./manifest.js";
 import { PREFIX, sign, type Module, type RawResponse } from "./module.js";
 import { ObjectNotFound, STORAGE_PATH, STORAGE_REQUEST_HEADER, storageRequestHeader, type ListPage, type StorageObject, type StorageProvider, type StorageTestResult, type StorageUsage } from "./storage.js";
 import { collect } from "./storage-server.js";
@@ -37,9 +42,12 @@ import { FrameReader, MessageAssembler, OPCODES, acceptKey, encodeFrame } from "
 import { VERSION_TYPES_FIELDS, VERSION_TYPE_AUTO_CONFIRM, VERSION_TYPE_FIELDS, VERSION_TYPE_LIMITS } from "./versions.js";
 
 /** The event channels Sonara has (the part of an event type before the first dot). */
-export const CHANNELS = ["playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration", "vault", "timemachine"] as const;
-/** Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's events). */
-export const SESSION_CHANNELS = ["migration", "vault", "timemachine"] as const;
+export const CHANNELS = [
+  "playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration", "vault", "timemachine", "blend",
+] as const;
+/** Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's, Vault's,
+ * Time Machine's and Blend's events). */
+export const SESSION_CHANNELS = ["migration", "vault", "timemachine", "blend"] as const;
 /** Like Sonara: the last 200 events can be replayed. */
 export const REPLAY = 200;
 
@@ -140,6 +148,74 @@ export class SonaraHarness {
     if (status !== 200 && status !== 404) throw new Error(`automation ${action}: ${status} ${JSON.stringify(body)}`);
     return body;
   }
+
+  /**
+   * Call the Blend extension `key` as Sonara does (`POST /sonara/v1/blend/<key>/<operation>`, signed) with `request`,
+   * or a made-up request of its kind (`sampleBlendRequest()`: `options` choose its size; `config` is the fields'
+   * defaults with `options.config` over them). A `taste_profile` is asked about `options.userId` (`u1` by default).
+   * `problems` is what Sonara would refuse in the answer (`blendAnswerProblems()`), or the error when the status isn't
+   * 200: empty when Sonara would use it.
+   */
+  async blend(key: string, request?: BlendRequest | Record<string, unknown>, options: SampleOptions & { userId?: string | null } = {}): Promise<BlendResult> {
+    const spec = this.module.blendManifest().find((s) => s.key === key);
+    if (!spec) throw new Error(`no Blend extension '${key}': register it with module.blendExtension()`);
+    if (request === undefined) {
+      const defaults = Object.fromEntries(Object.entries(spec.fields ?? {}).filter(([, f]) => f.default !== undefined).map(([name, f]) => [name, f.default]));
+      request = sampleBlendRequest(spec.kind, { ...options, config: { ...defaults, ...(options.config ?? {}) } });
+    }
+    const userId = options.userId === undefined ? (spec.kind === BLEND_PERSONAL_KIND ? "u1" : null) : options.userId;
+    const { status, body } = await this.call("POST", `/blend/${key}/${BLEND_KINDS[spec.kind]}`, request, { userId: userId ?? undefined });
+    const problems = status === 200 ? blendAnswerProblems({ ...request, kind: spec.kind }, body) : [`HTTP ${status}: ${JSON.stringify(body)}`];
+    return { status, body, request: request as BlendRequest, problems };
+  }
+}
+
+/** What `harness.blend()` gives: the answer, the request it answered and what Sonara would refuse in the answer. */
+export interface BlendResult {
+  status: number;
+  body: any;
+  request: BlendRequest;
+  problems: string[];
+}
+
+let crcTable: Uint32Array | undefined;
+function crc32(bytes: Uint8Array): number {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = (crcTable[(crc ^ byte) & 0xff] as number) ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** A square PNG of one color (`#rrggbb`), for a cover extension's tests. */
+export function solidPng(size = 256, color = "#1d4ed8"): Uint8Array {
+  if (!/^#[0-9a-fA-F]{6}$/.test(color)) throw new Error("a color like #1d4ed8");
+  const rgb = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));
+  const row = Buffer.alloc(1 + size * 3);
+  for (let x = 0; x < size; x++) row.set(rgb, 1 + 3 * x);
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), 8 + data.length);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header.set([8, 2, 0, 0, 0], 8); // 8 bits, RGB
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", header),
+    chunk("IDAT", deflateSync(Buffer.concat(Array.from({ length: size }, () => row)))), chunk("IEND", Buffer.alloc(0)),
+  ]);
+  return new Uint8Array(png.buffer, png.byteOffset, png.byteLength);
 }
 
 /** Overrides of a storage call's signature, to test refusals. */

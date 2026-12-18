@@ -3,8 +3,8 @@ import { checkStorage, type Storage } from "./storage.js";
 import { checkVersionTypes, type VersionType } from "./versions.js";
 
 /**
- * Module manifest types and an offline check (the `automation`, `storage`, `version_types`, `watch_targets` and
- * `migration_adapters` sections included). The server validates strictly; `POST /api/v1/modules/validate` gives the
+ * Module manifest types and an offline check (the `automation`, `storage`, `version_types`, `watch_targets`,
+ * `migration_adapters` and `blend_extensions` sections included). The server validates strictly; `POST /api/v1/modules/validate` gives the
  * full report. `assetsFromFolder` (in `sonara-sdk/module`, Node) builds the `assets` section.
  */
 
@@ -13,7 +13,7 @@ export const PERMISSIONS = [
   "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
   "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload", "analysis:write",
   "notifications:read", "automation:triggers", "automation:actions", "storage:adapter", "versions:write",
-  "watch:targets", "migration:adapter",
+  "watch:targets", "migration:adapter", "blend:extend",
 ] as const;
 
 /** Scopes only a module's service key gets (personal API keys can't use the endpoints behind them). */
@@ -76,6 +76,11 @@ export const EVENTS = [
   "timemachine.era_detected", "timemachine.chapter_created", "timemachine.milestone_discovered",
   "timemachine.historical_mix_generated", "timemachine.historical_recording_missing",
   "timemachine.history_import_completed", "timemachine.memory_rediscovered",
+  // Sonara Blend (Phase 42): one copy for each person in the Blend, ids, codes, days and counts only
+  "blend.created", "blend.member_joined", "blend.member_left", "blend.refreshed", "blend.generation_failed",
+  "blend.track_suggested", "blend.track_approved", "blend.shared_favorite", "blend.compatibility_reached",
+  "blend.discovery_liked", "blend.track_unavailable", "blend.track_available", "blend.milestone_reached",
+  "blend.recap_ready",
 ] as const;
 
 export const CAPABILITIES = [
@@ -272,7 +277,31 @@ export interface Manifest {
   /** Sonara Migration: sources the module reads for Sonara Migration (up to 10; needs `migration:adapter` and the
    * `migration_integration` capability). */
   migration_adapters?: MigrationAdapter[];
+  /** Sonara Blend: what the module adds to Blends (up to 16; needs `blend:extend` and `minimum_sonara_version` 1.14.0;
+   * `module.blendManifest()`). */
+  blend_extensions?: BlendExtension[];
 }
+
+/** Something a module adds to Sonara Blend (the manifest's `blend_extensions`): its kind, the form a Blend's owner fills
+ * in, and how long Sonara waits for an answer. */
+export interface BlendExtension {
+  /** 2-32 lower case letters, digits and _, starting with a letter. Sonara calls `POST /sonara/v1/blend/<key>/<operation>`. */
+  key: string;
+  /** Which part of a Blend it does; each kind has one operation (`BLEND_KINDS`). */
+  kind: BlendKind;
+  /** 1-60 characters. */
+  label: string;
+  /** At most 300 characters. */
+  description?: string;
+  /** The form a Blend's owner fills in (up to 10 settings), like `config_schema` but never secret: the values are kept
+   * with the Blend's settings and sent as `config`. A `taste_profile` has none (each person turns it on for themselves;
+   * their settings belong in the module's own settings panel). */
+  fields?: Record<string, ConfigField>;
+  /** How long Sonara waits for an answer (500-10000 ms; 5000 by default). */
+  timeout_ms?: number;
+}
+
+export type BlendKind = keyof typeof BLEND_KINDS;
 
 /** A kind of monitoring target a module adds to Sonara Watch (the manifest's `watch_targets`). */
 export interface WatchTargetType {
@@ -422,6 +451,27 @@ export const MIGRATION_LIMITS = {
   adapterId: 160, timeoutS: 30, maxJsonResponse: 1_000_000,
 } as const;
 /**
+ * Sonara Blend (Phase 42): the manifest's `blend_extensions`, what the module adds to Blends (shared playlists made from
+ * several people's taste). Needs the `blend:extend` permission (and the other way round); never on static modules. Each
+ * extension has one kind, and each kind one operation (`BLEND_KINDS`): Sonara calls
+ * `POST /sonara/v1/blend/<key>/<operation>`, signed, from background jobs only, and waits `timeout_ms`. What is sent
+ * and what may come back: `blend.ts`.
+ */
+export const BLEND_PERMISSION = "blend:extend";
+export const BLEND_EXTENSION_KEY = /^[a-z][a-z0-9_]{1,31}$/;
+export const BLEND_EXTENSION_KEYS = ["key", "kind", "label", "description", "fields", "timeout_ms"] as const;
+export const BLEND_KINDS = {
+  compatibility: "score", taste_profile: "profile", strategy: "rank", rule: "filter", voting: "decide", statistics: "cards",
+  challenge: "questions", artwork: "draw",
+} as const;
+/** No fields: each person turns it on for themselves. */
+export const BLEND_PERSONAL_KIND = "taste_profile";
+export const BLEND_LIMITS = { extensions: 16, fields: 10, label: 60, description: 300 } as const;
+/** Minimum, maximum and default of an extension's `timeout_ms`. */
+export const BLEND_TIMEOUT_MS = { minimum: 500, maximum: 10_000, default: 5000 } as const;
+/** Under `/sonara/v1`, called by Sonara. */
+export const BLEND_PATH = "/blend/{key}/{operation}";
+/**
  * `get_music_videos` (provider capability `music_videos`): body `{ track: { title, artists, album, duration_ms, isrc,
  * musicbrainz_recording_id }, limit }`, answer `{ videos: [{ url, title, channel?, duration_ms?, official?, kind?,
  * confidence? }] }` — videos on these services, which Sonara plays in their own embedded players.
@@ -464,7 +514,71 @@ export function checkManifest(manifest: Manifest): string[] {
   return [...problems, ...configProblems(manifest.config_schema), ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets),
     ...checkAutomation(manifest.automation, permissions), ...checkStorage(manifest.storage, permissions, manifest.capabilities ?? [], manifest.runtime),
     ...checkVersionTypes(manifest.version_types, permissions, manifest.runtime), ...watchTargetProblems(manifest, permissions),
-    ...migrationAdapterProblems(manifest, permissions)];
+    ...migrationAdapterProblems(manifest, permissions), ...blendExtensionProblems(manifest, permissions)];
+}
+
+/** `blend_extensions` checked like the server checks it: each extension (`blendExtensionFieldProblems`), unique keys,
+ * at most 16, the `blend:extend` permission going together with the section, and never on static modules. */
+function blendExtensionProblems(manifest: Manifest, permissions: readonly string[]): string[] {
+  const extensions: unknown = manifest.blend_extensions;
+  if (extensions === undefined || extensions === null || (Array.isArray(extensions) && extensions.length === 0))
+    return permissions.includes(BLEND_PERMISSION) ? [`permissions: ${BLEND_PERMISSION} needs blend_extensions`] : [];
+  if (!Array.isArray(extensions)) return ["blend_extensions: a list of extensions"];
+  const problems: string[] = [];
+  if (manifest.runtime === "static") problems.push("blend_extensions: a static module has no service to ask");
+  if (!permissions.includes(BLEND_PERMISSION)) problems.push(`blend_extensions need the ${BLEND_PERMISSION} permission`);
+  if (extensions.length > BLEND_LIMITS.extensions) problems.push(`blend_extensions: at most ${BLEND_LIMITS.extensions}`);
+  const seen = new Set<string>();
+  extensions.forEach((spec: unknown, i) => {
+    const where = `blend_extensions[${i}]`;
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      problems.push(`${where}: an object with key, kind and label`);
+      return;
+    }
+    problems.push(...blendExtensionFieldProblems(where, spec as Loose));
+    const raw = (spec as Loose)["key"];
+    if (typeof raw !== "string" || !BLEND_EXTENSION_KEY.test(raw.trim())) return;
+    if (seen.has(raw.trim())) problems.push("blend_extensions: a key is used twice");
+    seen.add(raw.trim());
+  });
+  return problems;
+}
+
+/** One entry of `blend_extensions`: what the server's BlendExtensionSpec refuses (texts and field names are trimmed
+ * first, as the server trims them; a missing key takes the default, an explicit null doesn't). */
+function blendExtensionFieldProblems(where: string, extension: Loose): string[] {
+  const problems: string[] = [];
+  for (const name of Object.keys(extension)) if (!has(BLEND_EXTENSION_KEYS, name)) problems.push(`${where}: unknown field ${name}`);
+  const key = extension["key"];
+  if (typeof key !== "string" || !BLEND_EXTENSION_KEY.test(key.trim())) problems.push(`${where}.key: 2-32 lower case letters, digits and _, starting with a letter`);
+  const kind = extension["kind"];
+  if (!has(Object.keys(BLEND_KINDS), kind)) problems.push(`${where}.kind: one of ${Object.keys(BLEND_KINDS).join(", ")}`);
+  const label = extension["label"];
+  if (typeof label !== "string" || label.trim().length < 1 || label.trim().length > BLEND_LIMITS.label) problems.push(`${where}.label: 1-${BLEND_LIMITS.label} characters`);
+  const description = extension["description"];
+  if (description !== undefined && description !== null && (typeof description !== "string" || description.trim().length > BLEND_LIMITS.description))
+    problems.push(`${where}.description: at most ${BLEND_LIMITS.description} characters`);
+  let fields: unknown = extension["fields"] === undefined ? {} : extension["fields"];
+  if (!fields || typeof fields !== "object" || Array.isArray(fields) || Object.keys(fields).length > BLEND_LIMITS.fields) {
+    problems.push(`${where}.fields: an object of at most ${BLEND_LIMITS.fields} settings`);
+    fields = {};
+  }
+  for (const [name, field] of Object.entries(fields as Loose)) {
+    const at = `${where}.fields.${name}`;
+    if (!CONFIG_KEY.test(name.trim())) problems.push(`${at}: lower case letters, digits and _`);
+    if (!field || typeof field !== "object" || Array.isArray(field)) {
+      problems.push(`${at}: an object with type and title`);
+      continue;
+    }
+    problems.push(...configFieldProblems(at, field as Loose));
+    if ((field as Loose)["secret"] === true) problems.push(`${at}: a Blend's settings are never secret (use config_schema)`);
+  }
+  if (kind === BLEND_PERSONAL_KIND && Object.keys(fields as Loose).length > 0)
+    problems.push(`${where}: a taste_profile has no fields (people's settings belong in a settings panel)`);
+  const timeout = extension["timeout_ms"] === undefined ? BLEND_TIMEOUT_MS.default : extension["timeout_ms"];
+  if (!isNumber(timeout) || !Number.isInteger(timeout) || timeout < BLEND_TIMEOUT_MS.minimum || timeout > BLEND_TIMEOUT_MS.maximum)
+    problems.push(`${where}.timeout_ms: ${BLEND_TIMEOUT_MS.minimum}-${BLEND_TIMEOUT_MS.maximum} milliseconds`);
+  return problems;
 }
 
 /** `migration_adapters` checked like the server checks it: each adapter (`migrationAdapterFieldProblems`), unique keys,

@@ -318,3 +318,119 @@ test("migration_adapters are checked offline like the server checks them", async
   const asStatic = checkManifest({ ...base, runtime: "static", entrypoint: undefined, migration_adapters: [good] } as M);
   assert.ok(asStatic.includes("migration_adapters: a static module has no service to read sources through"));
 });
+
+test("Sonara Blend's events, session-only channel and blend_extensions section match the protocol", async () => {
+  const m = await import("../src/manifest.js");
+  const b = await import("../src/blend.js");
+  const { MockSonara, SESSION_CHANNELS } = await import("../src/testing.js");
+  const events = [
+    "blend.created", "blend.member_joined", "blend.member_left", "blend.refreshed", "blend.generation_failed", "blend.track_suggested",
+    "blend.track_approved", "blend.shared_favorite", "blend.compatibility_reached", "blend.discovery_liked", "blend.track_unavailable",
+    "blend.track_available", "blend.milestone_reached", "blend.recap_ready",
+  ];
+  const all = protocol.events as Record<string, { scope: string; needs: string }>;
+  assert.deepEqual(Object.keys(all).filter((e) => e.startsWith("blend.")), events);
+  for (const event of events) {
+    assert.ok((m.EVENTS as readonly string[]).includes(event));
+    assert.deepEqual([all[event]?.scope, all[event]?.needs], ["user", "playlists:read"]);
+  }
+  assert.equal(protocol.realtime.channels["blend"], "session");
+  assert.ok((SESSION_CHANNELS as readonly string[]).includes("blend"));
+  const sonara = await MockSonara.start();
+  try {
+    assert.ok(!sonara.channels.has("blend")); // API keys never reach Blend's channel
+  } finally {
+    await sonara.stop();
+  }
+  const section = protocol.blend_extensions;
+  assert.equal(section.needs, m.BLEND_PERMISSION);
+  assert.ok((m.PERMISSIONS as readonly string[]).includes(m.BLEND_PERMISSION));
+  assert.equal(section.version, b.BLEND_VERSION);
+  assert.deepEqual([...m.BLEND_EXTENSION_KEYS], section.keys);
+  assert.equal(m.BLEND_EXTENSION_KEY.source, section.key_pattern);
+  assert.deepEqual([...m.CONFIG_FIELD_TYPES], section.field_types);
+  assert.deepEqual([m.BLEND_LIMITS.extensions, m.BLEND_LIMITS.fields], [section.max_extensions, section.max_fields]);
+  assert.deepEqual(m.BLEND_TIMEOUT_MS, section.timeout_ms);
+  assert.equal(protocol.request_prefix + m.BLEND_PATH, section.path);
+  assert.deepEqual([...b.BLEND_REQUEST_FIELDS], section.request_fields);
+  assert.deepEqual([...b.BLEND_BLEND_FIELDS], section.blend_fields);
+  assert.deepEqual([...b.BLEND_ONE_PER_BLEND], section.one_per_blend);
+  const kinds = section.kinds as Record<string, Record<string, any>>;
+  assert.deepEqual(m.BLEND_KINDS, Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, v["operation"]])));
+  assert.deepEqual(Object.keys(m.BLEND_KINDS), Object.keys(kinds));
+  assert.deepEqual(b.BLEND_KIND_REQUEST_FIELDS, Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, v["request"]])));
+  assert.deepEqual(b.BLEND_RESPONSE_FIELDS, Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, v["response"]])));
+  const personal = kinds[m.BLEND_PERSONAL_KIND] as Record<string, any>;
+  assert.equal(personal["personal"], true);
+  assert.deepEqual([...b.BLEND_TASTE_PROFILE_REQUEST_FIELDS], personal["request_fields"]);
+  assert.deepEqual([...b.BLEND_KNOWN_FIELDS], personal["item_fields"]);
+  assert.ok(String(personal["header"]).startsWith("X-Sonara-User"));
+  assert.deepEqual(Object.keys(kinds).filter((k) => kinds[k]?.["personal"]), [m.BLEND_PERSONAL_KIND]);
+  assert.deepEqual([...b.BLEND_COMPATIBILITY_CATEGORIES], kinds["compatibility"]?.["categories"]);
+  assert.deepEqual([...b.BLEND_PAIR_FIELDS], kinds["compatibility"]?.["pair_fields"]);
+  assert.deepEqual([...b.BLEND_VOTES], kinds["voting"]?.["votes"]);
+  assert.deepEqual([...b.BLEND_VOTED_RECORDING_FIELDS], kinds["voting"]?.["recording_fields"]);
+  assert.deepEqual([[...b.BLEND_CARD_FIELDS], b.BLEND_ANSWER_LIMITS.cards], [kinds["statistics"]?.["card_fields"], kinds["statistics"]?.["max_cards"]]);
+  const challenge = kinds["challenge"] as Record<string, any>;
+  assert.deepEqual([[...b.BLEND_QUESTION_FIELDS], b.BLEND_ANSWER_LIMITS.options, b.BLEND_ANSWER_LIMITS.questions],
+    [challenge["question_fields"], challenge["max_options"], challenge["max_questions"]]);
+  const artwork = kinds["artwork"] as Record<string, any>;
+  assert.deepEqual([b.BLEND_IMAGE_SIZES.minimum, b.BLEND_IMAGE_SIZES.maximum], [artwork["size"].minimum, artwork["size"].maximum]);
+  assert.equal(artwork["max_json_response_bytes"], b.BLEND_ANSWER_LIMITS.maxArtworkResponse);
+  assert.equal(section.max_json_response_bytes, b.BLEND_ANSWER_LIMITS.maxJsonResponse);
+  assert.deepEqual([...b.BLEND_RECORDING_FIELDS], section.recordings.fields);
+  assert.equal(section.recordings.max, b.BLEND_ANSWER_LIMITS.recordings);
+  const people = section.participants;
+  assert.deepEqual([...b.BLEND_PARTICIPANT_FIELDS], people.fields);
+  assert.deepEqual(b.BLEND_PARTS, people.parts);
+  assert.deepEqual(b.BLEND_TOP, people.top);
+  assert.deepEqual(b.BLEND_SWITCHES, people.switches);
+});
+
+test("blend_extensions are checked offline like the server checks them", async () => {
+  const { checkManifest } = await import("../src/manifest.js");
+  type M = Parameters<typeof checkManifest>[0];
+  const base = { id: "community.example.calm", name: "Calm", version: "1.0.0", sonara_api_version: "1", runtime: "container",
+    entrypoint: "http://calm:8080", minimum_sonara_version: "1.14.0", permissions: ["blend:extend"] } as M;
+  const good: NonNullable<M["blend_extensions"]>[number] = {
+    key: "calm_evening", kind: "strategy", label: "Calm evening", description: "Rates quiet tracks higher in the evening",
+    fields: { most: { type: "number", title: "Highest energy", default: 0.5, minimum: 0, maximum: 1 } }, timeout_ms: 3000,
+  };
+  const profile = { key: "listening_elsewhere", kind: "taste_profile", label: "Listening elsewhere" } as const;
+  assert.deepEqual(checkManifest({ ...base, blend_extensions: [good, profile] }), []);
+  assert.deepEqual(checkManifest(base), ["permissions: blend:extend needs blend_extensions"]);
+  assert.deepEqual(checkManifest({ ...base, permissions: [], blend_extensions: [good, { ...good, key: " calm_evening " }] }), [
+    "blend_extensions need the blend:extend permission", "blend_extensions: a key is used twice",
+  ]);
+  const bad = checkManifest({ ...base, blend_extensions: [
+    { key: "Calm", kind: "cards", label: " ", description: "x".repeat(301), extra: 1,
+      fields: { Most: { type: "float", title: "Most" }, token: { type: "string", title: "Token", secret: true } }, timeout_ms: 20_000 },
+    { key: "mine", kind: "taste_profile", label: "Mine", fields: { x: { type: "string", title: "X" } } },
+    { key: "slow", kind: "rule", label: "Slow", timeout_ms: null, fields: null },
+    { key: "half", kind: "voting", label: "Half", timeout_ms: 499.5 },
+  ] } as unknown as M);
+  assert.deepEqual([...bad].sort(), [
+    "blend_extensions[0]: unknown field extra",
+    "blend_extensions[0].key: 2-32 lower case letters, digits and _, starting with a letter",
+    "blend_extensions[0].kind: one of compatibility, taste_profile, strategy, rule, voting, statistics, challenge, artwork",
+    "blend_extensions[0].label: 1-60 characters",
+    "blend_extensions[0].description: at most 300 characters",
+    "blend_extensions[0].fields.Most: lower case letters, digits and _",
+    "blend_extensions[0].fields.Most.type: one of string, integer, number, boolean",
+    "blend_extensions[0].fields.token: a Blend's settings are never secret (use config_schema)",
+    "blend_extensions[0].timeout_ms: 500-10000 milliseconds",
+    "blend_extensions[1]: a taste_profile has no fields (people's settings belong in a settings panel)",
+    "blend_extensions[2].fields: an object of at most 10 settings",
+    "blend_extensions[2].timeout_ms: 500-10000 milliseconds",
+    "blend_extensions[3].timeout_ms: 500-10000 milliseconds",
+  ].sort());
+  const many = Array.from({ length: 17 }, (_, i) => ({
+    ...good, key: `strategy_${i}`, fields: Object.fromEntries(Array.from({ length: 11 }, (_, n) => [`f${n}`, { type: "number" as const, title: "F" }])),
+  }));
+  const problems = checkManifest({ ...base, blend_extensions: many });
+  assert.ok(problems.includes("blend_extensions: at most 16"));
+  assert.ok(problems.includes("blend_extensions[0].fields: an object of at most 10 settings"));
+  assert.deepEqual(checkManifest({ ...base, blend_extensions: { calm: good } } as unknown as M), ["blend_extensions: a list of extensions"]);
+  const staticModule = { ...base, runtime: "static", entrypoint: null, permissions: ["ui:custom_code"], blend_extensions: [good] } as unknown as M;
+  assert.ok(checkManifest(staticModule).includes("blend_extensions: a static module has no service to ask"));
+});

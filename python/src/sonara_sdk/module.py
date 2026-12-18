@@ -22,6 +22,10 @@ Storage adapters: :meth:`Module.storage_provider` registers an object store Sona
 ranged reads, verified uploads, copy, delete, usage); see :mod:`sonara_sdk.storage`. Its calls stream, so plug
 :meth:`Module.handle_stream` into other frameworks (``handle_raw`` works too, with whole bodies in memory).
 
+Sonara Blend: :meth:`Module.blend_extension` declares what the module adds to Blends (compatibility scores,
+recommendation strategies, playlist rules, voting, statistics cards, challenge questions, covers, or a person's taste
+profile) and answers Sonara's calls to it; see :mod:`sonara_sdk.blend`.
+
 With ``manifest=`` set, ``GET /manifest.json`` serves it (unsigned, like any public document), so administrators
 can register the module by its address: ``http://hello:8080/manifest.json``. With ``assets_dir=`` set, the module
 serves its custom components' files at ``GET /sonara/v1/assets/<path>`` (for manifests without ``assets.base_url``).
@@ -57,6 +61,7 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from sonara_sdk import automation as flow
+from sonara_sdk import blend
 from sonara_sdk import storage as store
 from sonara_sdk.manifest import ASSET_PATH, asset_type
 
@@ -159,6 +164,7 @@ class Module:
     _automation_actions: dict[str, tuple[dict[str, Any], flow.ActionHandler]] = field(default_factory=dict)
     _automation_triggers: dict[str, dict[str, Any]] = field(default_factory=dict)
     _storage: dict[str, store.Registered] = field(default_factory=dict)
+    _blend: dict[str, tuple[dict[str, Any], blend.Handler]] = field(default_factory=dict)
     _identify: Handler | None = None
     _health: Callable[[], dict[str, Any]] | None = None
     _on_activate: list[Callable[[dict[str, Any]], Any]] = field(default_factory=list)
@@ -280,6 +286,32 @@ class Module:
         """The manifest's ``storage`` section for the registered adapters (needs the ``storage:adapter`` permission
         and the ``storage_integration`` capability)."""
         return {"providers": [dict(r.spec) for r in self._storage.values()]}
+
+    def blend_extension(self, key: str, *, kind: str, label: str, description: str | None = None,
+                        fields: dict[str, dict[str, Any]] | None = None,
+                        timeout_ms: int | None = None) -> Callable[[blend.Handler], blend.Handler]:  # fmt: skip
+        """Declare a Blend extension (the manifest's ``blend_extensions``, permission ``blend:extend``) and answer
+        Sonara's calls to it: ``POST /sonara/v1/blend/<key>/<operation>``, the operation following from ``kind``
+        (:data:`sonara_sdk.blend.KINDS`). ``fields`` is the form a Blend's owner fills in (like ``config_schema``, never
+        secret; a ``taste_profile`` has none) and ``timeout_ms`` how long Sonara waits (500-10,000, 5,000 by default).
+
+        The handler gets a :class:`~sonara_sdk.blend.BlendRequest` (the request body as a dict, with ``user_id`` for
+        a ``taste_profile``) and returns the kind's answer; an ``artwork`` handler may return the PNG's bytes. An
+        answer Sonara would refuse is logged here with the reasons (:func:`~sonara_sdk.blend.answer_problems`) and
+        sent anyway: Sonara drops it and does without the extension. :meth:`blend_manifest` lists the declarations."""
+        spec = blend.extension_spec(key, kind=kind, label=label, description=description, fields=fields,
+                                    timeout_ms=timeout_ms)  # fmt: skip
+
+        def register(fn: blend.Handler) -> blend.Handler:
+            self._blend[key] = (spec, fn)
+            return fn
+
+        return register
+
+    def blend_manifest(self) -> list[dict[str, Any]]:
+        """The manifest's ``blend_extensions`` section for the declared extensions (needs the ``blend:extend``
+        permission; modules with it need ``minimum_sonara_version`` 1.14.0, as older servers refuse the section)."""
+        return [dict(spec) for spec, _ in self._blend.values()]
 
     def recognize(self, fn: Handler) -> Handler:
         self._identify = fn
@@ -443,6 +475,8 @@ class Module:
             return (200, _plain(handler(request))) if handler else (404, {"error": "not supported"})
         if route.startswith("/automation/actions/") and request.method == "POST":
             return self._automation(request, route[len("/automation/actions/") :])
+        if route.startswith("/blend/") and request.method == "POST":
+            return self._blend_call(request, route[len("/blend/") :])
         if route == "/recognition/identify" and request.method == "POST":
             return (200, _plain(self._identify(request))) if self._identify else (404, {"error": "not supported"})
         return 404, {"error": "not found"}
@@ -461,6 +495,26 @@ class Module:
             return 200, flow.answer(handler(call))
         except flow.ActionError as exc:
             return 200, exc.to_dict()
+
+    def _blend_call(self, request: Request, rest: str) -> tuple[int, dict[str, Any]]:
+        key, _, operation = rest.partition("/")
+        found = self._blend.get(key)
+        if found is None:
+            return 404, {"error": "no such Blend extension"}
+        spec, handler = found
+        if operation != blend.KINDS[spec["kind"]]:
+            return 404, {"error": "not supported"}
+        call = blend.BlendRequest(request.body, key=key, kind=spec["kind"], user_id=request.user_id,
+                                  headers=request.headers)  # fmt: skip
+        result = handler(call)
+        if isinstance(result, bytes | bytearray) and spec["kind"] == "artwork":
+            answer: dict[str, Any] = dict(blend.png_answer(bytes(result)))
+        else:
+            answer = _plain(result) if result is not None else {}
+        problems = blend.answer_problems({**request.body, "kind": spec["kind"]}, answer)
+        if problems:
+            logger.warning("Sonara will drop this answer of Blend extension %s: %s", key, "; ".join(problems[:5]))
+        return 200, answer
 
     def serve(self, host: str = "0.0.0.0", port: int = 8080) -> None:
         """Run a small threaded HTTP server (standard library only)."""
