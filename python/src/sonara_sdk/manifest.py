@@ -2,7 +2,7 @@
 
 The server validates manifests strictly (``POST /api/v1/modules/validate`` gives the full report); :meth:`check`
 catches the common mistakes offline, the ``automation``, ``storage``, ``version_types``, ``watch_targets``,
-``migration_adapters`` and ``blend_extensions`` sections included.
+``migration_adapters``, ``blend_extensions`` and ``insights_extensions`` sections included.
 :func:`assets_from_folder` builds the ``assets`` section for custom components from a local folder.
 """
 
@@ -21,7 +21,8 @@ PERMISSIONS = {"library:read", "library:write", "playback:read", "playback:write
                "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
                "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload",
                "analysis:write", "notifications:read", "automation:triggers", "automation:actions",
-               "storage:adapter", "versions:write", "watch:targets", "migration:adapter", "blend:extend"}  # fmt: skip
+               "storage:adapter", "versions:write", "watch:targets", "migration:adapter", "blend:extend",
+               "insights:extend"}  # fmt: skip
 # Scopes only a module's service key gets (personal API keys can't use the endpoints behind them).
 MODULE_ONLY_SCOPES = ("analysis:write", "automation:events", "versions:write")
 CAPABILITIES = {"discovery_provider", "metadata_provider", "external_service", "music_video_provider",
@@ -99,7 +100,12 @@ EVENTS = {"track.discovered", "track.imported", "track.identification_requested"
           "blend.created", "blend.member_joined", "blend.member_left", "blend.refreshed", "blend.generation_failed",
           "blend.track_suggested", "blend.track_approved", "blend.shared_favorite", "blend.compatibility_reached",
           "blend.discovery_liked", "blend.track_unavailable", "blend.track_available", "blend.milestone_reached",
-          "blend.recap_ready"}  # fmt: skip
+          "blend.recap_ready",
+          # Sonara Insights (Phase 43): the person's own listening and reports, and one about the library (the last, a
+          # system event); ids, counts, codes and days only
+          "insights.milestone_reached", "insights.streak_reached", "insights.favorite_artist_changed",
+          "insights.genre_discovered", "insights.report_ready", "insights.report_failed", "insights.export_ready",
+          "insights.completeness_dropped"}  # fmt: skip
 # static: no service at all, only interface items, custom components and their files.
 RUNTIMES = ("container", "remote", "static")
 # The web app's places (frontend.slots): the context Sonara sends as a query parameter, and the permission it needs.
@@ -243,6 +249,52 @@ MAX_BLEND_EXTENSIONS, MAX_BLEND_EXTENSION_FIELDS = 16, 10
 BLEND_LABEL_MAX, BLEND_DESCRIPTION_MAX = 60, 300
 BLEND_TIMEOUT_MS = (500, 10_000, 5_000)  # minimum, maximum, default
 BLEND_PATH = "/blend/{key}/{operation}"  # under /sonara/v1, called by Sonara
+# Sonara Insights (Phase 43): the manifest's "insights_extensions", what the module adds to Insights (statistics,
+# dashboards, reports and files). Needs the insights:extend permission (and the other way round), the permissions its
+# inputs need, and minimum_sonara_version 1.15.0; never on static modules. Each extension has one kind, and each kind one
+# operation (INSIGHTS_KINDS): Sonara calls POST /sonara/v1/insights/<key>/<operation>, signed, from background jobs only,
+# waits timeout_ms (500-10000, 5000 by default) and keeps the answer for refresh_hours (1-720, 24 by default). A metric,
+# report or widget is about one person ("personal") or about the server; "inputs" are the totals it would like with each
+# call; "fields" is the form each person fills in (like config_schema, never secret; personal extensions and file formats
+# only, sent as "config"). What is sent and what may come back: sonara_sdk.insights.
+INSIGHTS_PERMISSION = "insights:extend"
+INSIGHTS_SINCE = (1, 15, 0)  # the lowest minimum_sonara_version
+INSIGHTS_EXTENSION_KEY = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+INSIGHTS_EXTENSION_KEYS = ("key", "kind", "label", "description", "scope", "permission", "inputs", "fields",
+                           "refresh_hours", "timeout_ms", "unit", "combine", "first_days", "multiple", "file")  # fmt: skip
+INSIGHTS_KINDS: dict[str, str] = {
+    "metric": "values", "dimension": "labels", "report": "document", "widget": "content", "billing": "charges",
+    "export": "file",
+}  # fmt: skip
+INSIGHTS_SCOPED = ("metric", "report", "widget")  # the kinds that name their scope
+INSIGHTS_SCOPES = ("personal", "server")
+# What an extension of each scope may ask for -> the module permission it needs besides insights:extend.
+INSIGHTS_INPUTS: dict[str, dict[str, str]] = {
+    "personal": {"listening_days": "statistics:read", "top_artists": "statistics:read",
+                 "top_tracks": "statistics:read", "top_genres": "statistics:read"},
+    "server": {"library_totals": "library:read"},
+}  # fmt: skip
+INSIGHTS_LABELS_NEED = "library:read"  # a dimension is sent titles and artists of the library's recordings
+# The Sonara permissions an extension about the server may name ("permission": who sees it; the first by default).
+INSIGHTS_READERS = ("system.manage", "storage.manage", "library.manage", "quality.manage", "acquisition.manage",
+                    "flow.manage")  # fmt: skip
+INSIGHTS_UNITS = ("count", "ms", "percent", "ratio", "score", "days", "bytes", "bytes_per_second", "money", "bpm",
+                  "lufs", "hz", "kbps", "rating")  # fmt: skip
+INSIGHTS_COMBINE = ("sum", "average", "last")  # how a metric's days become weeks, months and a total
+INSIGHTS_FILES: dict[str, str] = {  # the files an export format may write -> what Sonara serves them as
+    "csv": "text/csv", "tsv": "text/tab-separated-values", "txt": "text/plain", "md": "text/markdown",
+    "json": "application/json", "jsonl": "application/x-ndjson", "xml": "application/xml", "yaml": "application/yaml",
+    "ics": "text/calendar", "pdf": "application/pdf", "parquet": "application/vnd.apache.parquet",
+    "sqlite": "application/vnd.sqlite3", "zip": "application/zip",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "ods": "application/vnd.oasis.opendocument.spreadsheet",
+}  # fmt: skip
+MAX_INSIGHTS_EXTENSIONS, MAX_INSIGHTS_EXTENSION_FIELDS = 16, 10
+INSIGHTS_LABEL_MAX, INSIGHTS_DESCRIPTION_MAX = 60, 300
+INSIGHTS_REFRESH_HOURS = (1, 720, 24)  # minimum, maximum, default
+INSIGHTS_FIRST_DAYS = (1, 3650, 365)  # how far back a metric is asked the first time
+INSIGHTS_TIMEOUT_MS = (500, 10_000, 5_000)
+INSIGHTS_PATH = "/insights/{key}/{operation}"  # under /sonara/v1, called by Sonara
 # get_music_videos (provider capability music_videos): videos on these services, which Sonara plays in their own
 # embedded players. Body {track: {title, artists, album, duration_ms, isrc, musicbrainz_recording_id}, limit};
 # answer {videos: [{url, title, channel?, duration_ms?, official?, kind?, confidence?}]}.
@@ -297,6 +349,9 @@ class Manifest:
     # Sonara Blend: [{key, kind, label, description?, fields?, timeout_ms?}]; needs blend:extend (see BLEND_EXTENSION_KEYS);
     # Module.blend_manifest() builds it (sonara_sdk.blend)
     blend_extensions: list[dict[str, Any]] = field(default_factory=list)
+    # Sonara Insights: [{key, kind, label, ...}]; needs insights:extend and Sonara 1.15.0 (see INSIGHTS_EXTENSION_KEYS);
+    # Module.insights_manifest() builds it (sonara_sdk.insights)
+    insights_extensions: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: str | Path) -> Manifest:
@@ -340,7 +395,7 @@ class Manifest:
                 + storage.check(self.storage, self.permissions, self.capabilities, self.runtime)
                 + versions.check(self.version_types, self.permissions, self.runtime)
                 + self._watch_target_problems() + self._migration_adapter_problems()
-                + self._blend_extension_problems())  # fmt: skip
+                + self._blend_extension_problems() + self._insights_extension_problems())  # fmt: skip
 
     def _config_problems(self) -> list[str]:
         """``config_schema`` checked like the server checks it (keys, field types, lengths, limits, unknown keys)."""
@@ -501,6 +556,44 @@ class Manifest:
             if isinstance(key, str) and BLEND_EXTENSION_KEY.fullmatch(key.strip()):
                 if key.strip() in seen:
                     problems.append("blend_extensions: a key is used twice")
+                seen.add(key.strip())
+        return problems
+
+    def _insights_extension_problems(self) -> list[str]:
+        """``insights_extensions`` checked like the server checks it: each extension
+        (:func:`insights_extension_problems`), unique keys, at most 16, the insights:extend permission going together with
+        the section, the permissions the extensions' inputs need, Sonara 1.15.0 or later, and never on static modules."""
+        extensions: Any = self.insights_extensions
+        if not extensions:
+            if INSIGHTS_PERMISSION in self.permissions:
+                return [f"permissions: {INSIGHTS_PERMISSION} needs insights_extensions"]
+            return []
+        if not isinstance(extensions, list):
+            return ["insights_extensions: a list of extensions"]
+        problems = []
+        if self.runtime == "static":
+            problems.append("insights_extensions: a static module has no service to ask")
+        if INSIGHTS_PERMISSION not in self.permissions:
+            problems.append(f"insights_extensions need the {INSIGHTS_PERMISSION} permission")
+        oldest = re.match(r"(\d+)\.(\d+)\.(\d+)", str(self.minimum_sonara_version))
+        if oldest is not None and tuple(int(part) for part in oldest.groups()) < INSIGHTS_SINCE:
+            since = ".".join(str(part) for part in INSIGHTS_SINCE)
+            problems.append(f"insights_extensions need minimum_sonara_version {since} or later")
+        if len(extensions) > MAX_INSIGHTS_EXTENSIONS:
+            problems.append(f"insights_extensions: at most {MAX_INSIGHTS_EXTENSIONS}")
+        seen: set[str] = set()
+        for i, spec in enumerate(extensions):
+            where = f"insights_extensions[{i}]"
+            if not isinstance(spec, dict):
+                problems.append(f"{where}: an object with key, kind and label")
+                continue
+            problems += insights_extension_problems(where, spec)
+            problems += [f"{where}: needs the {needed} permission" for needed in insights_extension_needs(spec)
+                         if needed not in self.permissions]  # fmt: skip
+            key = spec.get("key")
+            if isinstance(key, str) and INSIGHTS_EXTENSION_KEY.fullmatch(key.strip()):
+                if key.strip() in seen:
+                    problems.append("insights_extensions: a key is used twice")
                 seen.add(key.strip())
         return problems
 
@@ -758,6 +851,113 @@ def _blend_extension_problems(where: str, spec: dict[str, Any]) -> list[str]:
         or not BLEND_TIMEOUT_MS[0] <= timeout <= BLEND_TIMEOUT_MS[1]
     ):
         problems.append(f"{where}.timeout_ms: {BLEND_TIMEOUT_MS[0]}-{BLEND_TIMEOUT_MS[1]} milliseconds")
+    return problems
+
+
+def insights_extension_needs(spec: dict[str, Any]) -> list[str]:
+    """The module permissions an entry of ``insights_extensions`` needs besides insights:extend."""
+    inputs = spec.get("inputs")
+    known = INSIGHTS_INPUTS.get(str(spec.get("scope")), {}) if spec.get("kind") in INSIGHTS_SCOPED else {}
+    needed = (
+        {known[i.strip()] for i in inputs if isinstance(i, str) and i.strip() in known}
+        if isinstance(inputs, list)
+        else set()
+    )
+    if spec.get("kind") == "dimension":
+        needed.add(INSIGHTS_LABELS_NEED)
+    return sorted(needed)
+
+
+def insights_extension_problems(where: str, spec: dict[str, Any]) -> list[str]:
+    """One entry of ``insights_extensions``: what the server's InsightsExtensionSpec refuses (texts and field names are
+    trimmed first, as the server trims them; a missing key takes the default)."""
+    problems = [f"{where}: unknown field {k}" for k in spec if k not in INSIGHTS_EXTENSION_KEYS]
+    key = spec.get("key")
+    if not isinstance(key, str) or not INSIGHTS_EXTENSION_KEY.fullmatch(key.strip()):
+        problems.append(f"{where}.key: 2-32 lower case letters, digits and _, starting with a letter")
+    kind, scope = spec.get("kind"), spec.get("scope")
+    if not isinstance(kind, str) or kind not in INSIGHTS_KINDS:
+        problems.append(f"{where}.kind: one of {', '.join(INSIGHTS_KINDS)}")
+        kind = None
+    label = spec.get("label")
+    if not isinstance(label, str) or not 1 <= len(label.strip()) <= INSIGHTS_LABEL_MAX:
+        problems.append(f"{where}.label: 1-{INSIGHTS_LABEL_MAX} characters")
+    description = spec.get("description")
+    if description is not None and (
+        not isinstance(description, str) or len(description.strip()) > INSIGHTS_DESCRIPTION_MAX
+    ):
+        problems.append(f"{where}.description: at most {INSIGHTS_DESCRIPTION_MAX} characters")
+    scoped = kind in INSIGHTS_SCOPED
+    if scope is not None and scope not in INSIGHTS_SCOPES:
+        problems.append(f"{where}.scope: personal (asked for each person who turned it on) or server")
+        scope = None
+    elif scoped and scope is None:
+        problems.append(f"{where}.scope: a {kind} names its scope: personal or server")
+    if kind is not None:
+        problems += _insights_misplaced(where, spec, kind, scope)
+    permission = spec.get("permission")
+    if permission is not None and (not isinstance(permission, str) or permission.strip() not in INSIGHTS_READERS):
+        problems.append(f"{where}.permission: one of {', '.join(INSIGHTS_READERS)}")
+    inputs: Any = spec.get("inputs", [])
+    if not isinstance(inputs, list) or not all(isinstance(i, str) for i in inputs):
+        problems.append(f"{where}.inputs: a list of names")
+    elif scoped and scope is not None:
+        names, known = [i.strip() for i in inputs], INSIGHTS_INPUTS[scope]
+        problems += [f"{where}.inputs: unknown {i} (there are {', '.join(known)})" for i in names if i not in known]
+        if len(set(names)) != len(names):
+            problems.append(f"{where}.inputs: something is there twice")
+    problems += _insights_field_problems(where, spec.get("fields", {}))
+    unit, file, combine, multiple = (spec.get(name) for name in ("unit", "file", "combine", "multiple"))
+    if kind == "metric" and (not isinstance(unit, str) or unit.strip() not in INSIGHTS_UNITS):
+        problems.append(f"{where}.unit: one of {', '.join(INSIGHTS_UNITS)}")
+    if combine is not None and combine not in INSIGHTS_COMBINE:
+        problems.append(f"{where}.combine: one of {', '.join(INSIGHTS_COMBINE)}")
+    if multiple is not None and not isinstance(multiple, bool):
+        problems.append(f"{where}.multiple: true or false")
+    if kind == "export" and (not isinstance(file, str) or file.strip() not in INSIGHTS_FILES):
+        problems.append(f"{where}.file: one of {', '.join(INSIGHTS_FILES)}")
+    for name, (low, high, default), noun in (("refresh_hours", INSIGHTS_REFRESH_HOURS, "hours"),
+                                             ("timeout_ms", INSIGHTS_TIMEOUT_MS, "milliseconds"),
+                                             ("first_days", INSIGHTS_FIRST_DAYS, "days")):  # fmt: skip
+        value = spec.get(name, default)
+        if name == "first_days" and value is None:  # like leaving it out; null isn't for the others
+            continue
+        if not _number(value) or not float(value).is_integer() or not low <= value <= high:
+            problems.append(f"{where}.{name}: {low}-{high} {noun}")
+    return problems
+
+
+def _insights_misplaced(where: str, spec: dict[str, Any], kind: str, scope: Any) -> list[str]:
+    """Settings of an extension that mean nothing for its kind and scope, which the server refuses."""
+    scoped = kind in INSIGHTS_SCOPED
+    fits = {"scope": scoped, "inputs": scoped, "unit": kind == "metric", "combine": kind == "metric",
+            "first_days": kind == "metric", "multiple": kind == "dimension", "file": kind == "export"}  # fmt: skip
+    if not scoped or scope is not None:  # without its scope, what depends on it can't be told
+        fits |= {"permission": scoped and scope == "server", "fields": scope == "personal" or kind == "export"}
+    problems = []
+    for name, fitting in fits.items():
+        value = spec.get(name)
+        nothing = value is None or (name == "inputs" and value == []) or (name == "fields" and value == {})
+        if not fitting and not nothing:
+            what = f"{scope} {kind}" if scoped and name in ("permission", "fields") else kind
+            problems.append(f"{where}.{name}: means nothing for {what} extensions")
+    return problems
+
+
+def _insights_field_problems(where: str, fields: Any) -> list[str]:
+    if not isinstance(fields, dict) or len(fields) > MAX_INSIGHTS_EXTENSION_FIELDS:
+        return [f"{where}.fields: an object of at most {MAX_INSIGHTS_EXTENSION_FIELDS} settings"]
+    problems = []
+    for name, field_spec in fields.items():
+        at = f"{where}.fields.{name}"
+        if not isinstance(name, str) or not CONFIG_KEY.fullmatch(name.strip()):
+            problems.append(f"{at}: lower case letters, digits and _")
+        if not isinstance(field_spec, dict):
+            problems.append(f"{at}: an object with type and title")
+            continue
+        problems += _config_field_problems(at, field_spec)
+        if field_spec.get("secret") is True:
+            problems.append(f"{at}: a person's Insights settings are never secret (use a settings panel)")
     return problems
 
 

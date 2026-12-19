@@ -15,9 +15,12 @@
  * - Sonara Blend: the types of each kind of extension's request and answer, `sampleBlendRequest`,
  *   `blendAnswerProblems` (what Sonara would refuse in an answer), `pngAnswer` and the rules of the manifest's
  *   `blend_extensions`; modules answer Blend calls with `sonara-sdk/module` (`blendExtension`).
+ * - Sonara Insights: the types of each kind of extension's request and answer, `sampleInsightsRequest`,
+ *   `insightsAnswerProblems` (what Sonara would refuse in an answer), `insightsChart`, `fileAnswer` and the rules of the
+ *   manifest's `insights_extensions`; modules answer Insights' calls with `sonara-sdk/module` (`insightsExtension`).
  * - `sonara-sdk/module`: everything a module service needs (Node): signatures, hooks, health, UI pages, slots,
- *   markers, actions, provider and recognition operations, storage adapters, Blend extensions, component files, and
- *   an HTTP server.
+ *   markers, actions, provider and recognition operations, storage adapters, Blend and Insights extensions, component
+ *   files, and an HTTP server.
  * - `sonara-sdk/component`: the bridge between a custom component and Sonara (browser, inside the component's frame).
  * - `sonara-sdk/testing`: a mock Sonara server (REST, server-sent events, WebSocket) and a harness that calls a module
  *   as Sonara would (Node).
@@ -87,6 +90,27 @@ export type {
   BlendParticipant, BlendQuestion, BlendRecording, BlendRequest, BlendRequests, BlendScore, BlendSound, BlendVotedRecording,
   SampleOptions,
 } from "./blend.js";
+
+export {
+  INSIGHTS_COMBINE, INSIGHTS_EXTENSION_KEY, INSIGHTS_EXTENSION_KEYS, INSIGHTS_FILES, INSIGHTS_FIRST_DAYS, INSIGHTS_INPUTS,
+  INSIGHTS_KINDS, INSIGHTS_LABELS_NEED, INSIGHTS_LIMITS, INSIGHTS_PATH, INSIGHTS_PERMISSION, INSIGHTS_READERS, INSIGHTS_REFRESH_HOURS,
+  INSIGHTS_SCOPED, INSIGHTS_SCOPES, INSIGHTS_SINCE, INSIGHTS_TIMEOUT_MS, INSIGHTS_UNITS,
+} from "./manifest.js";
+export type {
+  InsightsExtension, InsightsFile, InsightsInput, InsightsKind, InsightsReader, InsightsScope, InsightsUnit,
+} from "./manifest.js";
+export {
+  INSIGHTS_ALONG, INSIGHTS_ANSWER_LIMITS, INSIGHTS_BLOCKS, INSIGHTS_CHARGE_FIELDS, INSIGHTS_CHARTS, INSIGHTS_CHART_FIELDS,
+  INSIGHTS_COLUMN_FIELDS, INSIGHTS_INPUT_FIELDS, INSIGHTS_KIND_REQUEST_FIELDS, INSIGHTS_LABEL_FIELDS, INSIGHTS_LABEL_ID,
+  INSIGHTS_PROVIDER_FIELDS, INSIGHTS_RECORDING_FIELDS, INSIGHTS_REQUEST_FIELDS, INSIGHTS_RESPONSE_FIELDS, INSIGHTS_TOP,
+  INSIGHTS_VALUE_FIELDS, INSIGHTS_VERSION, fileAnswer, insightsAnswerProblems, insightsChart, insightsExtensionSpec,
+  sampleInsightsRequest,
+} from "./insights.js";
+export type {
+  InsightsAnswers, InsightsCharge, InsightsChart, InsightsColumn, InsightsContent, InsightsContext, InsightsHandler, InsightsInputs,
+  InsightsListeningDay, InsightsProvider, InsightsRecording, InsightsRequest, InsightsRequests, InsightsSampleOptions,
+  InsightsTopArtist, InsightsTopGenre, InsightsTopTrack,
+} from "./insights.js";
 
 export const VERSION = "1.1.0";
 export const API_VERSION = "1";

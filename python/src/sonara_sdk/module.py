@@ -26,6 +26,10 @@ Sonara Blend: :meth:`Module.blend_extension` declares what the module adds to Bl
 recommendation strategies, playlist rules, voting, statistics cards, challenge questions, covers, or a person's taste
 profile) and answers Sonara's calls to it; see :mod:`sonara_sdk.blend`.
 
+Sonara Insights: :meth:`Module.insights_extension` declares what the module adds to Insights (numbers per day, labels for
+recordings, widgets, reports, what a storage provider charged, file formats) and answers Sonara's calls to it; see
+:mod:`sonara_sdk.insights`.
+
 With ``manifest=`` set, ``GET /manifest.json`` serves it (unsigned, like any public document), so administrators
 can register the module by its address: ``http://hello:8080/manifest.json``. With ``assets_dir=`` set, the module
 serves its custom components' files at ``GET /sonara/v1/assets/<path>`` (for manifests without ``assets.base_url``).
@@ -53,7 +57,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -61,13 +65,15 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from sonara_sdk import automation as flow
-from sonara_sdk import blend
+from sonara_sdk import blend, insights
 from sonara_sdk import storage as store
 from sonara_sdk.manifest import ASSET_PATH, asset_type
 
 logger = logging.getLogger("sonara_sdk.module")
 PREFIX = "/sonara/v1"
 MAX_SKEW_S = 300
+# The largest request body read, in bytes. A table to write as a file (an Insights export, up to 5,000 rows) is larger.
+MAX_BODY, MAX_INSIGHTS_BODY = 2_000_000, 20_000_000
 ACTIVATION_HELP = (
     "No module secret, so Sonara's activation is refused. Start the module with SONARA_MODULE_SECRET set to "
     "the secret in the module's connection details in Sonara, or give Sonara this module's own secret (the "
@@ -165,6 +171,7 @@ class Module:
     _automation_triggers: dict[str, dict[str, Any]] = field(default_factory=dict)
     _storage: dict[str, store.Registered] = field(default_factory=dict)
     _blend: dict[str, tuple[dict[str, Any], blend.Handler]] = field(default_factory=dict)
+    _insights: dict[str, tuple[dict[str, Any], insights.Handler]] = field(default_factory=dict)
     _identify: Handler | None = None
     _health: Callable[[], dict[str, Any]] | None = None
     _on_activate: list[Callable[[dict[str, Any]], Any]] = field(default_factory=list)
@@ -313,6 +320,48 @@ class Module:
         permission; modules with it need ``minimum_sonara_version`` 1.14.0, as older servers refuse the section)."""
         return [dict(spec) for spec, _ in self._blend.values()]
 
+    def insights_extension(self, key: str, *, kind: str, label: str, description: str | None = None,
+                           scope: str | None = None, permission: str | None = None, inputs: Sequence[str] = (),
+                           fields: dict[str, dict[str, Any]] | None = None, refresh_hours: int | None = None,
+                           timeout_ms: int | None = None, unit: str | None = None, combine: str | None = None,
+                           first_days: int | None = None, multiple: bool | None = None,
+                           file: str | None = None) -> Callable[[insights.Handler], insights.Handler]:  # fmt: skip
+        """Declare an Insights extension (the manifest's ``insights_extensions``, permission ``insights:extend``) and
+        answer Sonara's calls to it: ``POST /sonara/v1/insights/<key>/<operation>``, the operation following from ``kind``
+        (:data:`sonara_sdk.insights.KINDS`).
+
+        ``scope`` (a ``metric``, ``widget`` or ``report`` names one) is ``personal`` or ``server``; ``permission`` is the
+        Sonara permission people need to see one about the server (``system.manage`` by default). ``inputs`` are the totals
+        it would like with each call (:data:`~sonara_sdk.insights.INPUTS`), which a person may withhold. ``fields`` is the
+        form each person fills in (like ``config_schema``, never secret; personal extensions and an ``export`` only).
+        ``refresh_hours`` (1-720, 24 by default) is how long an answer counts as new, and ``timeout_ms`` how long Sonara
+        waits (500-10,000, 5,000 by default). A ``metric`` has a ``unit``, how its days become weeks, months and a total
+        (``combine``: ``sum`` by default, ``average`` or ``last``) and ``first_days``, how far back it is asked the first
+        time (365); a ``dimension`` may say ``multiple`` (up to 5 labels for a recording); an ``export`` names its
+        ``file``. Raises ValueError for what Sonara would refuse.
+
+        The handler gets an :class:`~sonara_sdk.insights.InsightsRequest` (the request body as a dict, with ``user_id``
+        for what is about a person) and returns the kind's answer; an ``export`` handler may return the file's ``str``
+        or ``bytes``. An answer Sonara would refuse is logged here with the reasons
+        (:func:`~sonara_sdk.insights.answer_problems`) and sent anyway: Sonara drops it and keeps what it knew.
+        :meth:`insights_manifest` lists the declarations."""
+        spec = insights.extension_spec(
+            key, kind=kind, label=label, description=description, scope=scope, permission=permission, inputs=inputs,
+            fields=fields, refresh_hours=refresh_hours, timeout_ms=timeout_ms, unit=unit, combine=combine,
+            first_days=first_days, multiple=multiple, file=file)  # fmt: skip
+
+        def register(fn: insights.Handler) -> insights.Handler:
+            self._insights[key] = (spec, fn)
+            return fn
+
+        return register
+
+    def insights_manifest(self) -> list[dict[str, Any]]:
+        """The manifest's ``insights_extensions`` section for the declared extensions (needs the ``insights:extend``
+        permission, ``statistics:read`` or ``library:read`` for what they are sent, and ``minimum_sonara_version``
+        1.15.0, as older servers refuse the section)."""
+        return [dict(spec) for spec, _ in self._insights.values()]
+
     def recognize(self, fn: Handler) -> Handler:
         self._identify = fn
         return fn
@@ -419,7 +468,7 @@ class Module:
         if path.partition("?")[0].startswith(STORAGE_PREFIX):
             return store.handle(self, method, path, headers, body)
         raw = body if isinstance(body, bytes) else b"".join(store._body_chunks(body))
-        status, answer_headers, data = self.handle_raw(method, path, headers, raw[:2_000_000])
+        status, answer_headers, data = self.handle_raw(method, path, headers, raw[: _body_limit(path)])
         return store.Response(status, answer_headers, [data])
 
     def _asset(self, path: str) -> tuple[bytes, str] | None:
@@ -477,6 +526,8 @@ class Module:
             return self._automation(request, route[len("/automation/actions/") :])
         if route.startswith("/blend/") and request.method == "POST":
             return self._blend_call(request, route[len("/blend/") :])
+        if route.startswith("/insights/") and request.method == "POST":
+            return self._insights_call(request, route[len("/insights/") :])
         if route == "/recognition/identify" and request.method == "POST":
             return (200, _plain(self._identify(request))) if self._identify else (404, {"error": "not supported"})
         return 404, {"error": "not found"}
@@ -516,6 +567,27 @@ class Module:
             logger.warning("Sonara will drop this answer of Blend extension %s: %s", key, "; ".join(problems[:5]))
         return 200, answer
 
+    def _insights_call(self, request: Request, rest: str) -> tuple[int, dict[str, Any]]:
+        key, _, operation = rest.partition("/")
+        found = self._insights.get(key)
+        if found is None:
+            return 404, {"error": "no such Insights extension"}
+        spec, handler = found
+        if operation != insights.KINDS[spec["kind"]]:
+            return 404, {"error": "not supported"}
+        call = insights.InsightsRequest(request.body, key=key, kind=spec["kind"], user_id=request.user_id,
+                                        headers=request.headers)  # fmt: skip
+        result = handler(call)
+        if isinstance(result, str | bytes | bytearray) and spec["kind"] == "export":
+            answer = insights.file_answer(result)
+        else:
+            answer = _plain(result) if result is not None else {}
+        # known=None: the names of labels may have been sent with an earlier call
+        problems = insights.answer_problems({**request.body, "kind": spec["kind"]}, answer, spec, known=None)
+        if problems:
+            logger.warning("Sonara will drop this answer of Insights extension %s: %s", key, "; ".join(problems[:5]))
+        return 200, answer
+
     def serve(self, host: str = "0.0.0.0", port: int = 8080) -> None:
         """Run a small threaded HTTP server (standard library only)."""
         self.server(host, port).serve_forever()
@@ -532,7 +604,7 @@ class Module:
                     self._stream()
                     return
                 length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(min(length, 2_000_000)) if length else b""
+                body = self.rfile.read(min(length, _body_limit(self.path))) if length else b""
                 status, headers, raw = module.handle_raw(self.command, self.path, dict(self.headers), body)
                 self.send_response(status)
                 for name, value in headers.items():
@@ -568,6 +640,10 @@ class Module:
 
 
 STORAGE_PREFIX = PREFIX + "/storage/"
+
+
+def _body_limit(path: str) -> int:
+    return MAX_INSIGHTS_BODY if path.startswith(PREFIX + "/insights/") else MAX_BODY
 
 
 def _capabilities(provider: Any) -> list[str]:

@@ -14,6 +14,7 @@
  * module.storageProvider("memory", { name: "Memory" }, new MemoryStorage()); // an in-memory adapter for tests
  * const blend = await harness.blend("calm_evening");      // a Blend extension, with a made-up request of its kind
  * assert.deepEqual(blend.problems, []);                    // what Sonara would refuse in the answer
+ * const mood = await harness.insights("mood", undefined, { withheld: ["listening_days"] }); // an Insights extension, when a person keeps an input
  *
  * const sonara = await MockSonara.start();                 // a real HTTP server on localhost
  * sonara.tracks.push({ id: "t1", title: "Song", artists: [{ name: "A" }] });
@@ -34,7 +35,8 @@ import { deflateSync } from "node:zlib";
 import { AUTOMATION_MAX_PAYLOAD_BYTES, AUTOMATION_RESERVED_PAYLOAD_KEYS } from "./automation.js";
 import { blendAnswerProblems, sampleBlendRequest, type BlendRequest, type SampleOptions } from "./blend.js";
 import type { Track, VersionTypeAssignment } from "./client.js";
-import { BLEND_KINDS, BLEND_PERSONAL_KIND } from "./manifest.js";
+import { insightsAnswerProblems, sampleInsightsRequest, type InsightsRequest, type InsightsSampleOptions } from "./insights.js";
+import { BLEND_KINDS, BLEND_PERSONAL_KIND, INSIGHTS_KINDS } from "./manifest.js";
 import { PREFIX, sign, type Module, type RawResponse } from "./module.js";
 import { ObjectNotFound, STORAGE_PATH, STORAGE_REQUEST_HEADER, storageRequestHeader, type ListPage, type StorageObject, type StorageProvider, type StorageTestResult, type StorageUsage } from "./storage.js";
 import { collect } from "./storage-server.js";
@@ -44,10 +46,11 @@ import { VERSION_TYPES_FIELDS, VERSION_TYPE_AUTO_CONFIRM, VERSION_TYPE_FIELDS, V
 /** The event channels Sonara has (the part of an event type before the first dot). */
 export const CHANNELS = [
   "playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration", "vault", "timemachine", "blend",
+  "insights",
 ] as const;
 /** Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's, Vault's,
- * Time Machine's and Blend's events). */
-export const SESSION_CHANNELS = ["migration", "vault", "timemachine", "blend"] as const;
+ * Time Machine's, Blend's and Insights' events). */
+export const SESSION_CHANNELS = ["migration", "vault", "timemachine", "blend", "insights"] as const;
 /** Like Sonara: the last 200 events can be replayed. */
 export const REPLAY = 200;
 
@@ -168,6 +171,37 @@ export class SonaraHarness {
     const problems = status === 200 ? blendAnswerProblems({ ...request, kind: spec.kind }, body) : [`HTTP ${status}: ${JSON.stringify(body)}`];
     return { status, body, request: request as BlendRequest, problems };
   }
+
+  /**
+   * Call the Insights extension `key` as Sonara does (`POST /sonara/v1/insights/<key>/<operation>`, signed) with `request`, or
+   * a made-up request of its kind with the inputs it asks for (`sampleInsightsRequest()`: `options` choose its days and
+   * sizes; `withheld` are inputs the person keeps, so try that too; `config` is the fields' defaults with `options.config`
+   * over them). A personal extension and an `export` are asked for `options.userId` (`u1` by default). `problems` is what
+   * Sonara would refuse in the answer (`insightsAnswerProblems()`), or the error when the status isn't 200: empty when
+   * Sonara would use it.
+   */
+  async insights(key: string, request?: InsightsRequest | Record<string, unknown>,
+    options: Omit<InsightsSampleOptions, "scope" | "inputs"> & { userId?: string | null } = {}): Promise<InsightsResult> {
+    const spec = this.module.insightsManifest().find((s) => s.key === key);
+    if (!spec) throw new Error(`no Insights extension '${key}': register it with module.insightsExtension()`);
+    if (request === undefined) {
+      const defaults = Object.fromEntries(Object.entries(spec.fields ?? {}).filter(([, f]) => f.default !== undefined).map(([name, f]) => [name, f.default]));
+      request = sampleInsightsRequest(spec.kind, { ...options, scope: spec.scope, inputs: spec.inputs, config: { ...defaults, ...(options.config ?? {}) } });
+    }
+    const about = spec.scope === "personal" || spec.kind === "export";
+    const userId = options.userId === undefined ? (about ? "u1" : null) : options.userId;
+    const { status, body } = await this.call("POST", `/insights/${key}/${INSIGHTS_KINDS[spec.kind]}`, request, { userId: userId ?? undefined });
+    const problems = status === 200 ? insightsAnswerProblems({ ...request, kind: spec.kind }, body, spec) : [`HTTP ${status}: ${JSON.stringify(body)}`];
+    return { status, body, request: request as InsightsRequest, problems };
+  }
+}
+
+/** What `harness.insights()` gives: the answer, the request it answered and what Sonara would refuse in the answer. */
+export interface InsightsResult {
+  status: number;
+  body: any;
+  request: InsightsRequest;
+  problems: string[];
 }
 
 /** What `harness.blend()` gives: the answer, the request it answered and what Sonara would refuse in the answer. */

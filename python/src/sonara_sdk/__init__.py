@@ -14,6 +14,9 @@
 * :mod:`sonara_sdk.blend` — Sonara Blend: what a module adds to Blends (:meth:`Module.blend_extension`; compatibility,
   strategies, rules, voting, statistics, challenges, covers and taste profiles), the requests and answers, and how
   Sonara checks an answer.
+* :mod:`sonara_sdk.insights` — Sonara Insights: what a module adds to Insights (:meth:`Module.insights_extension`; numbers
+  per day, labels for recordings, widgets, reports, storage charges and file formats), the requests and answers, and how
+  Sonara checks an answer.
 * :mod:`sonara_sdk.versions` — recording versions: the manifest's ``version_types`` and suggesting version types for
   tracks (:meth:`SonaraClient.set_version_types`; ``versions:write``).
 * :mod:`sonara_sdk.ui` — the declarative interface blocks.
@@ -28,6 +31,7 @@
 from sonara_sdk.automation import ActionError, ActionRequest, ActionResult, AutomationContext
 from sonara_sdk.blend import BlendRequest
 from sonara_sdk.client import SonaraAPIError, SonaraClient, events
+from sonara_sdk.insights import InsightsRequest
 from sonara_sdk.manifest import Manifest
 from sonara_sdk.module import HookEvent, Module, NotFound, sign, verify
 from sonara_sdk.socket import ConnectionClosed, SonaraSocket, WebSocketError, socket_events
@@ -42,8 +46,8 @@ from sonara_sdk.storage import (
 )
 
 __all__ = ["AccessDenied", "ActionError", "ActionRequest", "ActionResult", "AutomationContext", "BlendRequest",
-           "ConnectionClosed", "HookEvent", "ListPage", "Manifest", "Module", "NotFound", "ObjectNotFound",
-           "ProviderUnavailable", "SonaraAPIError", "SonaraClient", "SonaraSocket", "StorageError", "StorageObject",
-           "UploadStream", "WebSocketError", "events", "sign", "socket_events", "verify"]  # fmt: skip
+           "ConnectionClosed", "HookEvent", "InsightsRequest", "ListPage", "Manifest", "Module", "NotFound",
+           "ObjectNotFound", "ProviderUnavailable", "SonaraAPIError", "SonaraClient", "SonaraSocket", "StorageError",
+           "StorageObject", "UploadStream", "WebSocketError", "events", "sign", "socket_events", "verify"]  # fmt: skip
 __version__ = "1.1.0"
 API_VERSION = "1"

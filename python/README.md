@@ -4,7 +4,7 @@ The Python SDK for [Sonara](https://github.com/Open-Sonara/Sonara). It covers th
 
 - **Calling the API.** `SonaraClient` works with an API key or a module's service key. Errors come back typed, and rate-limited calls are retried.
 - **Receiving events.** `events()` reads server-sent events, and `socket_events()` the WebSocket (standard library only). Both resume where they left off after a reconnect.
-- **Writing modules.** `Module` handles signature checks, hooks, health, declarative UI pages, slots, seek bar markers, context actions, catalog provider and recognition operations, storage adapters, Sonara Blend extensions, the files of custom components, and a small HTTP server that needs nothing outside the standard library. Recognition modules granted `recognition:audio` read the clip Sonara sends with `request.audio()`.
+- **Writing modules.** `Module` handles signature checks, hooks, health, declarative UI pages, slots, seek bar markers, context actions, catalog provider and recognition operations, storage adapters, Sonara Blend and Sonara Insights extensions, the files of custom components, and a small HTTP server that needs nothing outside the standard library. Recognition modules granted `recognition:audio` read the clip Sonara sends with `request.audio()`.
 
 It also includes manifest helpers, JSON logging, a mock Sonara server (REST, server-sent events and WebSocket) and a test harness. The `sonara-registry` tool publishes modules in a module directory.
 
@@ -250,6 +250,49 @@ MANIFEST.update(minimum_sonara_version="1.14.0", permissions=["blend:extend"], b
 
 `sonara_sdk.blend` has `TypedDict`s for every kind's request and answer, and `blend.sample_request(kind)` builds a request with made-up references to test with. `SonaraHarness.blend(key)` calls an extension as Sonara does and checks its answer.
 
+## Sonara Insights extensions
+
+Sonara Insights is Sonara's statistics, dashboards, reports and files (Sonara 1.15.0 and later). A module granted `insights:extend` can add to it: a number per day, a way of sorting the library's recordings, a part of a dashboard, a part of a report, what a storage provider charged, or a format for the files people make. Declare each extension with `@module.insights_extension`; the decorator answers Sonara's calls and `insights_manifest()` builds the manifest's `insights_extensions`:
+
+```python
+from sonara_sdk import InsightsRequest, Module
+
+module = Module("community.example.mood")
+usual = {"type": "integer", "title": "Minutes on a usual day", "default": 60, "minimum": 1}
+
+
+@module.insights_extension(
+    "mood",
+    kind="metric",
+    scope="personal",
+    label="Mood",
+    unit="score",
+    combine="average",
+    inputs=["listening_days"],
+    fields={"usual": usual},
+)
+def mood(request: InsightsRequest):
+    usual_ms = request.config["usual"] * 60_000
+    days = request.inputs.get("listening_days", [])  # not there when the person keeps it to themselves
+    return {"values": [{"day": d["day"], "value": round(min(100, 100 * d["listened_ms"] / usual_ms))} for d in days]}
+
+
+MANIFEST.update(
+    minimum_sonara_version="1.15.0",
+    permissions=["insights:extend", "statistics:read"],
+    insights_extensions=module.insights_manifest(),
+)
+```
+
+- **Kinds.** Each kind has one call, `POST /sonara/v1/insights/<key>/<operation>`, signed like every request: `metric` (`values`: `values`, a number per day, in one of Sonara's units, with a `currency` for money), `dimension` (`labels`: up to 50 `values` with an `id` and a `label`, and `labels` by recording, one each, or up to 5 with `multiple`), `widget` (`content`: up to 6 `blocks`, 2 of them charts), `report` (`document`: up to 40 `blocks`, 12 of them charts), `billing` (`charges`: what each provider charged for some days, shown beside Sonara's own estimates and never added to them) and `export` (`file`: a file's `text` or `base64`, or return its text or bytes). Blocks are `ui`'s, without links, buttons or track ids, and `insights.chart()` makes a chart.
+- **Scope.** A `metric`, `widget` or `report` is `personal` (about one person, whose id is `request.user_id`, from the `X-Sonara-User` header) or about the `server` (`library_totals` is its only input, and only holders of its `permission`, `system.manage` by default, see it). An `export` is asked for one person too. `fields` is a form each person fills in (the request's `config`, defaults included; never secret), so only personal extensions and file formats have one. Settings of the whole server belong in `config_schema`.
+- **What is sent, and what isn't.** Nothing about a person until they turn this one extension on for themselves, and then only those of its `inputs` they tick: `listening_days` (plays and listening time per day), `top_artists` (at most 100), `top_tracks` (200) and `top_genres` (50), without what their library restrictions hide. Inputs they keep to themselves are in `withheld`, so the extension has to work without them (`request.withheld`). A file format gets the table the person exports, as they see it, with the names of music in it; a table that names other people is never sent. Labels are asked for with the titles and artists of the library's recordings, never with who played them. Charges are asked for with your storage providers' ids and kinds, not with addresses, buckets or keys. Never sent: single plays, the times of plays, and anybody's name or account. When somebody turns an extension off, Sonara deletes what the module said about them, and the module isn't told: keep nothing you were sent.
+- **When.** From Sonara's background jobs only, never while somebody waits. Sonara keeps the answers. It asks for a metric and for charges again every `refresh_hours` (1 to 720, 24 by default): a metric for `first_days` the first time (365 by default) and for the last 35 days afterwards, charges for 400 days. It asks for a widget or report when somebody opens one whose answer is older than that, and for the labels of new recordings within an hour, at most 200 in a call, and for all of them again every `refresh_hours`.
+- **Answers.** Sonara waits `timeout_ms` (500 to 10,000, 5,000 by default) and reads at most 300 KB of JSON (1 MB for a file, which may have 700,000 bytes). When anything doesn't fit, or the module fails or is too slow, Sonara uses none of the answer: what it knew before stays, with a note, and it waits longer before each new try. Leave a day out, or make its value `None`, when you don't know it; Sonara never shows it as 0. `insights.answer_problems(request, answer, spec)` tells you what Sonara would refuse, and the module logs it as a warning before sending the answer.
+- **Rules.** Up to 16 extensions, each with a `key` (2–32 lower-case letters, digits and `_`, starting with a letter), a `kind`, a `label` (up to 60 characters), an optional `description` (up to 300) and up to 10 `fields`. The section needs `insights:extend` and the other way round, `minimum_sonara_version` 1.15.0, `statistics:read` for what it asks about people, and `library:read` for `library_totals` and for a `dimension`. Static modules can't have it. `Manifest.check()` checks it like the server.
+
+`sonara_sdk.insights` has `TypedDict`s for every kind's request and answer, and `insights.sample_request(kind)` builds a made-up request to test with. `SonaraHarness.insights(key)` calls an extension as Sonara does and checks its answer; call it once more with `withheld=[…]` to see what people get who keep an input.
+
 ## Slots and seek bar markers
 
 A slot item puts content in one of the web app's places: Home, an album, artist or playlist page, track details, Now Playing, the player bar. Sonara asks for it with the place's context as a query parameter, which arrives in `request.query`:
@@ -298,6 +341,8 @@ facts = harness.ui("/slots/pressings", query={"album_id": "a1"})  # the query is
 status, headers, body = harness.asset("index.html")  # a file of assets_dir, as Sonara downloads it
 result = harness.blend("calm_evening")  # a Blend extension, with a made-up request of its kind and its fields' defaults
 assert result.status == 200 and result.problems == []  # what Sonara would refuse in the answer
+mood = harness.insights("mood", withheld=["listening_days"])  # an Insights extension, when a person keeps an input
+assert mood.problems == []
 
 with MockSonara() as sonara:  # a real HTTP server on localhost
     sonara.tracks.append({"id": "t1", "title": "Song", "artists": [{"name": "A"}]})
@@ -306,7 +351,7 @@ with MockSonara() as sonara:  # a real HTTP server on localhost
     sonara.drop_connections()  # test reconnecting (since replays what was missed)
 ```
 
-`harness.blend(key, request=None, config=…, user_id=…)` takes `blend.sample_request()`'s options (`participants`, `recordings`, `length`, `count`, `size`, `colors`…); a `taste_profile` is asked about `"u1"` unless you pass `user_id`. `solid_png(size, color)` makes a PNG to test covers with. `MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`), analysis results (`sonara.analysis`) and version type suggestions (`sonara.version_types`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
+`harness.blend(key, request=None, config=…, user_id=…)` takes `blend.sample_request()`'s options (`participants`, `recordings`, `length`, `count`, `size`, `colors`…); a `taste_profile` is asked about `"u1"` unless you pass `user_id`. `harness.insights(key, request=None, config=…, withheld=…, user_id=…)` takes `insights.sample_request()`'s options (`days`, `last`, `recordings`, `providers`, `rows`) and asks personal extensions and file formats about `"u1"` too. `solid_png(size, color)` makes a PNG to test covers with. `MockSonara` also answers library scans, Inbox uploads (`sonara.uploads`), analysis results (`sonara.analysis`) and version type suggestions (`sonara.version_types`). Its event stream and WebSocket speak Sonara's protocol: `since` / `Last-Event-ID` replay of the last 200 events, `resync`, heartbeats, hello, snapshot, subscribe and ping; `sonara.channels` sets what the key may read.
 
 ## Publishing in a module directory
 

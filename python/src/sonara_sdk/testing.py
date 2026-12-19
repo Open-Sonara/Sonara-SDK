@@ -15,6 +15,7 @@ status, written = disk.write({"root": "/music"}, "Albums/b.flac", b"...")   # si
 module.storage_provider("memory", MemoryStorage(), name="Memory")  # an in-memory adapter for tests
 result = harness.blend("calm_evening")                         # a Blend extension, with a made-up request
 assert result.status == 200 and not result.problems, result.problems   # Sonara would use the answer
+result = harness.insights("mood", withheld=["listening_days"])  # an Insights extension, when a person keeps an input
 
 with MockSonara() as sonara:               # a real HTTP server on localhost
     sonara.tracks.append({"id": "t1", "title": "Song", "artists": [{"name": "A"}]})
@@ -36,6 +37,7 @@ import threading
 import time
 import uuid
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.parser import BytesParser
@@ -45,14 +47,15 @@ from typing import Any, Self
 from urllib.parse import parse_qs, urlencode
 
 from sonara_sdk import blend as blends
+from sonara_sdk import insights as insights_
 from sonara_sdk import storage as store
 from sonara_sdk.module import PREFIX, Module, sign
 from sonara_sdk.socket import CLOSE, PING, PONG, TEXT, FrameReader, MessageAssembler, accept_key, encode_frame
 
 CHANNELS = ("playback", "library", "playlist", "download", "workspace", "collection", "quality", "watch", "migration",
-            "vault", "timemachine", "blend")  # fmt: skip
+            "vault", "timemachine", "blend", "insights")  # fmt: skip
 # Channels only a signed-in session reads: like Sonara, an API key never reaches them (Sonara Migration's events).
-SESSION_CHANNELS = ("migration", "vault", "timemachine", "blend")
+SESSION_CHANNELS = ("migration", "vault", "timemachine", "blend", "insights")
 REPLAY = 200  # like Sonara: the last 200 events can be replayed
 
 
@@ -148,6 +151,32 @@ class SonaraHarness:
         problems = blends.answer_problems(request, body) if status == 200 else [f"HTTP {status}: {body}"]
         return BlendResult(status, body, request, problems)
 
+    def insights(self, key: str, request: dict[str, Any] | None = None, *, config: dict[str, Any] | None = None,
+                 withheld: Sequence[str] = (), user_id: str | None = None, **sample: Any) -> InsightsResult:  # fmt: skip
+        """Call the Insights extension registered as ``key`` as Sonara does
+        (``POST /sonara/v1/insights/<key>/<operation>``) and check its answer like Sonara
+        (:func:`sonara_sdk.insights.answer_problems`). Without ``request``, a made-up one of the extension's kind with the
+        inputs it asks for (:func:`sonara_sdk.insights.sample_request`; ``sample`` passes ``days``, ``last``,
+        ``recordings``, ``providers`` or ``rows``), but not those in ``withheld`` (a person may keep any of them, so try
+        that too), with ``config``: the fields' defaults, then what is given. A personal extension and an ``export`` are
+        asked for ``user_id`` (``u1`` by default), as Sonara sends the person's id."""
+        spec = next((s for s in self.module.insights_manifest() if s["key"] == key), None)
+        if spec is None:
+            raise KeyError(f"no Insights extension {key!r} is registered")
+        kind, scope = spec["kind"], spec.get("scope")
+        if request is None:
+            given = {
+                name: f["default"] for name, f in (spec.get("fields") or {}).items() if f.get("default") is not None
+            }
+            request = insights_.sample_request(kind, scope=scope, inputs=spec.get("inputs", ()), withheld=withheld,
+                                               config={**given, **(config or {})}, **sample)  # fmt: skip
+        if user_id is None and (scope == "personal" or kind == "export"):
+            user_id = "u1"
+        status, body = self.call("POST", insights_.PATH.format(key=key, operation=insights_.KINDS[kind]), request,
+                                 user_id=user_id)  # fmt: skip
+        problems = insights_.answer_problems(request, body, spec) if status == 200 else [f"HTTP {status}: {body}"]
+        return InsightsResult(status, body, request, problems)
+
     def automation(self, action: str, config: dict[str, Any] | None = None, *, dry_run: bool = False,
                    test: bool | None = None, user_id: str | None = "u1", scope: str = "personal",
                    execution_id: str | None = None, attempt: int = 1) -> dict[str, Any]:  # fmt: skip
@@ -166,6 +195,17 @@ class SonaraHarness:
 class BlendResult:
     """A Blend extension's answer to one call (``status``, ``body``), the request it got, and what Sonara would refuse
     in the answer (``problems``; empty: Sonara would use it)."""
+
+    status: int
+    body: dict[str, Any]
+    request: dict[str, Any]
+    problems: list[str] = field(default_factory=list)
+
+
+@dataclass
+class InsightsResult:
+    """An Insights extension's answer to one call (``status``, ``body``), the request it got, and what Sonara would
+    refuse in the answer (``problems``; empty: Sonara would use it)."""
 
     status: int
     body: dict[str, Any]

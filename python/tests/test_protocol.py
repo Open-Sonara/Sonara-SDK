@@ -375,6 +375,80 @@ def test_blend_events_channel_and_section() -> None:
     assert {k: tuple(v) for k, v in people["switches"].items()} == blend.SWITCHES
 
 
+def test_insights_events_channel_and_section() -> None:
+    """Sonara Insights (Phase 43): seven events about a person's own listening and reports (statistics:read) and one about
+    the library (a system event), the session-only channel, the insights:extend permission and the insights_extensions
+    section with its calls."""
+    from sonara_sdk import insights
+    from sonara_sdk import manifest as m
+    from sonara_sdk.testing import SESSION_CHANNELS, MockSonara
+
+    personal = ["insights.milestone_reached", "insights.streak_reached", "insights.favorite_artist_changed",
+                "insights.genre_discovered", "insights.report_ready", "insights.report_failed",
+                "insights.export_ready"]  # fmt: skip
+    events = {e: (v["scope"], v["needs"]) for e, v in PROTOCOL["events"].items() if e.startswith("insights.")}
+    assert events == {**dict.fromkeys(personal, ("user", "statistics:read")),
+                      "insights.completeness_dropped": ("system", "events:subscribe")}  # fmt: skip
+    assert set(events) <= EVENTS
+    assert PROTOCOL["realtime"]["channels"]["insights"] == "session" and "insights" in SESSION_CHANNELS
+    assert "insights" not in MockSonara().channels  # API keys never reach Insights' channel
+    section = PROTOCOL["insights_extensions"]
+    assert section["needs"] == m.INSIGHTS_PERMISSION == insights.PERMISSION and m.INSIGHTS_PERMISSION in PERMISSIONS
+    assert section["minimum_sonara_version"] == ".".join(str(part) for part in m.INSIGHTS_SINCE)
+    assert section["version"] == insights.VERSION
+    assert list(section["keys"]) == list(m.INSIGHTS_EXTENSION_KEYS)
+    assert section["key_pattern"] == m.INSIGHTS_EXTENSION_KEY.pattern
+    assert list(section["field_types"]) == list(m.CONFIG_FIELD_TYPES)
+    assert (section["max_extensions"], section["max_fields"]) == (
+        m.MAX_INSIGHTS_EXTENSIONS, m.MAX_INSIGHTS_EXTENSION_FIELDS)  # fmt: skip
+
+    def span(values: dict[str, int]) -> tuple[int, int, int]:
+        return values["minimum"], values["maximum"], values["default"]
+
+    assert span(section["refresh_hours"]) == m.INSIGHTS_REFRESH_HOURS
+    assert span(section["timeout_ms"]) == m.INSIGHTS_TIMEOUT_MS
+    assert section["path"] == PROTOCOL["request_prefix"] + m.INSIGHTS_PATH
+    assert list(section["request_fields"]) == list(insights.REQUEST_FIELDS)
+    scopes = section["scopes"]
+    assert (tuple(scopes["kinds"]), tuple(scopes["values"])) == (m.INSIGHTS_SCOPED, m.INSIGHTS_SCOPES)
+    assert tuple(scopes["server_permissions"]) == m.INSIGHTS_READERS
+    assert scopes["server_default"] == m.INSIGHTS_READERS[0]
+    assert {s: {i: v["needs"] for i, v in names.items()} for s, names in section["inputs"].items()} == m.INSIGHTS_INPUTS
+    most = {i: v["max"] for names in section["inputs"].values() for i, v in names.items() if v["max"] is not None}
+    assert most == insights.TOP
+    assert {i: tuple(v) for i, v in section["input_fields"].items()} == insights.INPUT_FIELDS
+    assert section["dimension_needs"] == m.INSIGHTS_LABELS_NEED
+    kinds = section["kinds"]
+    assert {k: v["operation"] for k, v in kinds.items()} == m.INSIGHTS_KINDS
+    assert {k: tuple(v["request"]) for k, v in kinds.items()} == insights.KIND_REQUEST_FIELDS
+    assert {k: tuple(v["response"]) for k, v in kinds.items()} == insights.RESPONSE_FIELDS
+    metric, dimension, billing, export = (kinds[k] for k in ("metric", "dimension", "billing", "export"))
+    assert (tuple(metric["units"]), tuple(metric["combine"])) == (m.INSIGHTS_UNITS, m.INSIGHTS_COMBINE)
+    assert (span(metric["first_days"]), metric["again_days"]) == (m.INSIGHTS_FIRST_DAYS, insights.AGAIN_DAYS)
+    assert tuple(metric["value_fields"]) == insights.VALUE_FIELDS
+    assert tuple(dimension["recording_fields"]) == insights.RECORDING_FIELDS
+    assert tuple(dimension["value_fields"]) == insights.LABEL_FIELDS
+    assert dimension["label_id_pattern"] == insights.LABEL_ID.pattern
+    assert (dimension["max_labels"], dimension["max_recordings"]) == (insights.MAX_LABELS, insights.MAX_RECORDINGS)
+    assert dimension["max_labels_per_recording"] == insights.MAX_LABELS_PER_RECORDING
+    for kind in ("widget", "report"):
+        assert tuple(kinds[kind]["blocks"]) == insights.BLOCKS
+        assert kinds[kind]["max_blocks"] == insights.MAX_BLOCKS[kind]
+        assert kinds[kind]["max_charts"] == insights.MAX_CHARTS[kind]
+    assert (tuple(billing["provider_fields"]), tuple(billing["charge_fields"])) == (
+        insights.PROVIDER_FIELDS, insights.CHARGE_FIELDS)  # fmt: skip
+    assert (billing["max_charges"], billing["days"]) == (insights.MAX_CHARGES, insights.BILLING_DAYS)
+    assert tuple(export["column_fields"]) == insights.COLUMN_FIELDS and export["files"] == m.INSIGHTS_FILES
+    assert (export["max_file_bytes"], export["max_rows"]) == (insights.MAX_FILE_BYTES, insights.MAX_ROWS)
+    chart = section["chart"]
+    assert (tuple(chart["fields"]), tuple(chart["along"])) == (insights.CHART_FIELDS, insights.ALONG)
+    assert tuple(chart["units"]) == insights.UNITS and chart["max_points"] == insights.MAX_POINTS
+    assert {k: (v["series"][1], v["time_only"]) for k, v in chart["charts"].items()} == insights.CHARTS
+    assert section["max_json_response_bytes"] == {"usual": insights.MAX_JSON_RESPONSE,
+                                                  "export": insights.MAX_EXPORT_RESPONSE}  # fmt: skip
+    assert section["header"].startswith("X-Sonara-User")
+
+
 def test_migration_adapters_checked_offline() -> None:
     from sonara_sdk.manifest import Manifest
 
@@ -523,3 +597,106 @@ def test_blend_extensions_checked_offline() -> None:
     static = Manifest.from_dict({**base, "runtime": "static", "entrypoint": None, "permissions": ["ui:custom_code"],
                                  "blend_extensions": [good]})  # fmt: skip
     assert "blend_extensions: a static module has no service to ask" in static.check()
+
+
+def test_insights_extensions_checked_offline() -> None:
+    from sonara_sdk.manifest import Manifest
+
+    base = {"id": "community.example.mood", "name": "Mood", "version": "1.0.0", "entrypoint": "http://mood:8080",
+            "minimum_sonara_version": "1.15.0",
+            "permissions": ["insights:extend", "statistics:read", "library:read"]}  # fmt: skip
+    good = {"key": "mood", "kind": "metric", "scope": "personal", "label": "Mood", "description": "From a diary",
+            "unit": "score", "combine": "average", "first_days": 90, "inputs": ["listening_days", "top_genres"],
+            "fields": {"city": {"type": "string", "title": "City", "max_length": 60}}, "refresh_hours": 12,
+            "timeout_ms": 3000}  # fmt: skip
+    every = [good, {"key": "tempo", "kind": "dimension", "label": "Tempo class", "multiple": True},
+             {"key": "sleep", "kind": "widget", "scope": "personal", "label": "Sleep", "permission": None},
+             {"key": "year", "kind": "report", "scope": "server", "permission": "library.manage", "label": "The year",
+              "inputs": ["library_totals"]},
+             {"key": "bills", "kind": "billing", "label": "Bill"},
+             {"key": "sheet", "kind": "export", "label": "Excel", "file": "xlsx", "fields": good["fields"]}]  # fmt: skip
+    assert Manifest.from_dict({**base, "insights_extensions": every}).check() == []
+    assert Manifest.from_dict(base).check() == ["permissions: insights:extend needs insights_extensions"]
+    problems = Manifest.from_dict(
+        {**base, "permissions": [], "minimum_sonara_version": "1.14.9",
+         "insights_extensions": [good, {**good, "key": " mood "}, every[1], every[3]]}
+    ).check()  # fmt: skip
+    assert problems == [
+        "insights_extensions need the insights:extend permission",
+        "insights_extensions need minimum_sonara_version 1.15.0 or later",
+        "insights_extensions[0]: needs the statistics:read permission",
+        "insights_extensions[1]: needs the statistics:read permission", "insights_extensions: a key is used twice",
+        "insights_extensions[2]: needs the library:read permission",
+        "insights_extensions[3]: needs the library:read permission",
+    ]  # fmt: skip
+    bad = Manifest.from_dict(
+        {
+            **base,
+            "insights_extensions": [
+                {"key": "Mood", "kind": "number", "label": " ", "description": "x" * 301, "extra": 1, "scope": "mine",
+                 "fields": {"City": {"type": "float", "title": "City"}, "token": {"type": "string", "title": "Token",
+                                                                                  "secret": True}},
+                 "refresh_hours": 0, "timeout_ms": None, "first_days": 3651},
+                {"key": "bare", "kind": "metric", "label": "Bare", "permission": "library.manage"},
+                {"key": "ours", "kind": "metric", "scope": "server", "label": "Ours", "unit": "date", "combine": "max",
+                 "permission": "library.stream", "inputs": ["top_artists", "library_totals", "library_totals"],
+                 "fields": {"city": {"type": "string", "title": "City"}}},
+                {"key": "mine", "kind": "widget", "scope": "personal", "label": "Mine", "permission": "system.manage",
+                 "unit": "count", "first_days": 1, "multiple": False, "file": "csv", "inputs": "top_artists"},
+                {"key": "labels", "kind": "dimension", "label": "Labels", "scope": "server", "combine": "sum",
+                 "inputs": ["library_totals"], "fields": {"a": {"type": "string", "title": "A"}}, "multiple": "yes"},
+                {"key": "sheet", "kind": "export", "label": "Sheet", "file": "exe"},
+                "bills",
+            ],
+        }
+    ).check()  # fmt: skip
+    where = "insights_extensions"
+    assert bad == [
+        f"{where}[0]: unknown field extra",
+        f"{where}[0].key: 2-32 lower case letters, digits and _, starting with a letter",
+        f"{where}[0].kind: one of metric, dimension, report, widget, billing, export",
+        f"{where}[0].label: 1-60 characters",
+        f"{where}[0].description: at most 300 characters",
+        f"{where}[0].scope: personal (asked for each person who turned it on) or server",
+        f"{where}[0].fields.City: lower case letters, digits and _",
+        f"{where}[0].fields.City.type: one of string, integer, number, boolean",
+        f"{where}[0].fields.token: a person's Insights settings are never secret (use a settings panel)",
+        f"{where}[0].refresh_hours: 1-720 hours",
+        f"{where}[0].timeout_ms: 500-10000 milliseconds",
+        f"{where}[0].first_days: 1-3650 days",
+        f"{where}[1].scope: a metric names its scope: personal or server",
+        f"{where}[1].unit: one of count, ms, percent, ratio, score, days, bytes, bytes_per_second, money, bpm, lufs, hz, "
+        "kbps, rating",
+        f"{where}[2].fields: means nothing for server metric extensions",
+        f"{where}[2].permission: one of system.manage, storage.manage, library.manage, quality.manage, "
+        "acquisition.manage, flow.manage",
+        f"{where}[2].inputs: unknown top_artists (there are library_totals)",
+        f"{where}[2].inputs: something is there twice",
+        f"{where}[2].unit: one of count, ms, percent, ratio, score, days, bytes, bytes_per_second, money, bpm, lufs, hz, "
+        "kbps, rating",
+        f"{where}[2].combine: one of sum, average, last",
+        f"{where}[3].unit: means nothing for widget extensions",
+        f"{where}[3].first_days: means nothing for widget extensions",
+        f"{where}[3].multiple: means nothing for widget extensions",
+        f"{where}[3].file: means nothing for widget extensions",
+        f"{where}[3].permission: means nothing for personal widget extensions",
+        f"{where}[3].inputs: a list of names",
+        f"{where}[4].scope: means nothing for dimension extensions",
+        f"{where}[4].inputs: means nothing for dimension extensions",
+        f"{where}[4].combine: means nothing for dimension extensions",
+        f"{where}[4].fields: means nothing for dimension extensions",
+        f"{where}[4].multiple: true or false",
+        f"{where}[5].file: one of csv, tsv, txt, md, json, jsonl, xml, yaml, ics, pdf, parquet, sqlite, zip, xlsx, ods",
+        f"{where}[6]: an object with key, kind and label",
+    ]
+    many = [{**good, "key": f"mood_{i}", "fields": {f"f{n}": {"type": "number", "title": "F"} for n in range(11)}}
+            for i in range(17)]  # fmt: skip
+    problems = Manifest.from_dict({**base, "insights_extensions": many}).check()
+    assert "insights_extensions: at most 16" in problems
+    assert "insights_extensions[0].fields: an object of at most 10 settings" in problems
+    assert Manifest.from_dict({**base, "insights_extensions": {"mood": good}}).check() == [
+        "insights_extensions: a list of extensions"
+    ]
+    static = Manifest.from_dict({**base, "runtime": "static", "entrypoint": None, "permissions": ["ui:custom_code"],
+                                 "insights_extensions": [good]})  # fmt: skip
+    assert "insights_extensions: a static module has no service to ask" in static.check()

@@ -447,7 +447,7 @@ function numericReference(code: number): string {
  * common named character references decoded, invisible and control characters gone, on one line, cut at `limit`
  * characters. (Sonara parses the HTML and knows every named reference; this is close enough to tell empty text and
  * repeated options apart.) */
-function plainText(value: string, limit: number): string {
+export function plainText(value: string, limit: number): string {
   let text = value
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(new RegExp(`<(${HIDDEN})\\b[^>]*>[\\s\\S]*?</\\1\\s*>`, "gi"), "")

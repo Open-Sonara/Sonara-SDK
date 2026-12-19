@@ -434,3 +434,156 @@ test("blend_extensions are checked offline like the server checks them", async (
   const staticModule = { ...base, runtime: "static", entrypoint: null, permissions: ["ui:custom_code"], blend_extensions: [good] } as unknown as M;
   assert.ok(checkManifest(staticModule).includes("blend_extensions: a static module has no service to ask"));
 });
+
+test("Sonara Insights' events, session-only channel and insights_extensions section match the protocol", async () => {
+  const m = await import("../src/manifest.js");
+  const n = await import("../src/insights.js");
+  const { MockSonara, SESSION_CHANNELS } = await import("../src/testing.js");
+  const personal = [
+    "insights.milestone_reached", "insights.streak_reached", "insights.favorite_artist_changed", "insights.genre_discovered",
+    "insights.report_ready", "insights.report_failed", "insights.export_ready",
+  ];
+  const all = protocol.events as Record<string, { scope: string; needs: string }>;
+  const events = Object.entries(all).filter(([e]) => e.startsWith("insights.")).map(([e, v]) => [e, v.scope, v.needs]);
+  assert.deepEqual(events.sort(), [
+    ...personal.map((e) => [e, "user", "statistics:read"]), ["insights.completeness_dropped", "system", "events:subscribe"],
+  ].sort());
+  assert.ok(events.every(([e]) => (EVENTS as readonly string[]).includes(e as string)));
+  assert.equal(protocol.realtime.channels["insights"], "session");
+  assert.ok((SESSION_CHANNELS as readonly string[]).includes("insights"));
+  const sonara = await MockSonara.start();
+  try {
+    assert.ok(!sonara.channels.has("insights")); // API keys never reach Insights' channel
+  } finally {
+    await sonara.stop();
+  }
+  const section = protocol.insights_extensions;
+  assert.equal(section.needs, m.INSIGHTS_PERMISSION);
+  assert.ok((m.PERMISSIONS as readonly string[]).includes(m.INSIGHTS_PERMISSION));
+  assert.deepEqual([section.minimum_sonara_version, section.version], [m.INSIGHTS_SINCE, n.INSIGHTS_VERSION]);
+  assert.deepEqual([...m.INSIGHTS_EXTENSION_KEYS], section.keys);
+  assert.equal(m.INSIGHTS_EXTENSION_KEY.source, section.key_pattern);
+  assert.deepEqual([m.INSIGHTS_LIMITS.extensions, m.INSIGHTS_LIMITS.fields], [section.max_extensions, section.max_fields]);
+  assert.deepEqual([m.INSIGHTS_REFRESH_HOURS, m.INSIGHTS_TIMEOUT_MS], [section.refresh_hours, section.timeout_ms]);
+  assert.equal(protocol.request_prefix + m.INSIGHTS_PATH, section.path);
+  assert.deepEqual([...n.INSIGHTS_REQUEST_FIELDS], section.request_fields);
+  const { scopes } = section;
+  assert.deepEqual([[...m.INSIGHTS_SCOPED], [...m.INSIGHTS_SCOPES], [...m.INSIGHTS_READERS]], [scopes.kinds, scopes.values, scopes.server_permissions]);
+  assert.equal(m.INSIGHTS_READERS[0], scopes.server_default);
+  const inputs = section.inputs as Record<string, Record<string, { needs: string; max: number | null }>>;
+  const needs = Object.entries(inputs).map(([scope, names]) => [scope, Object.fromEntries(Object.entries(names).map(([i, v]) => [i, v.needs]))]);
+  assert.deepEqual(m.INSIGHTS_INPUTS, Object.fromEntries(needs));
+  const most = Object.values(inputs).flatMap((names) => Object.entries(names)).filter(([, v]) => v.max !== null).map(([i, v]) => [i, v.max]);
+  assert.deepEqual(n.INSIGHTS_TOP, Object.fromEntries(most));
+  assert.deepEqual(n.INSIGHTS_INPUT_FIELDS, section.input_fields);
+  assert.equal(m.INSIGHTS_LABELS_NEED, section.dimension_needs);
+  const kinds = section.kinds as Record<string, Record<string, any>>;
+  const by = (name: string) => Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, v[name]]));
+  assert.deepEqual(m.INSIGHTS_KINDS, by("operation"));
+  assert.deepEqual(Object.keys(m.INSIGHTS_KINDS), Object.keys(kinds));
+  assert.deepEqual([n.INSIGHTS_KIND_REQUEST_FIELDS, n.INSIGHTS_RESPONSE_FIELDS], [by("request"), by("response")]);
+  const limits = n.INSIGHTS_ANSWER_LIMITS;
+  const { metric, dimension, billing, export: file } = kinds as Record<"metric" | "dimension" | "billing" | "export", Record<string, any>>;
+  assert.deepEqual([[...m.INSIGHTS_UNITS], [...m.INSIGHTS_COMBINE]], [metric["units"], metric["combine"]]);
+  assert.deepEqual([m.INSIGHTS_FIRST_DAYS, limits.againDays], [metric["first_days"], metric["again_days"]]);
+  assert.deepEqual([...n.INSIGHTS_VALUE_FIELDS], metric["value_fields"]);
+  assert.deepEqual([[...n.INSIGHTS_RECORDING_FIELDS], [...n.INSIGHTS_LABEL_FIELDS]], [dimension["recording_fields"], dimension["value_fields"]]);
+  assert.equal(n.INSIGHTS_LABEL_ID.source, dimension["label_id_pattern"]);
+  assert.deepEqual([limits.labels, limits.recordings, limits.labelsPerRecording],
+    [dimension["max_labels"], dimension["max_recordings"], dimension["max_labels_per_recording"]]);
+  for (const kind of ["widget", "report"] as const) {
+    assert.deepEqual([...n.INSIGHTS_BLOCKS], kinds[kind]?.["blocks"]);
+    assert.deepEqual([limits.blocks[kind], limits.charts[kind]], [kinds[kind]?.["max_blocks"], kinds[kind]?.["max_charts"]]);
+  }
+  assert.deepEqual([[...n.INSIGHTS_PROVIDER_FIELDS], [...n.INSIGHTS_CHARGE_FIELDS]], [billing["provider_fields"], billing["charge_fields"]]);
+  assert.deepEqual([limits.charges, limits.billingDays], [billing["max_charges"], billing["days"]]);
+  assert.deepEqual([[...n.INSIGHTS_COLUMN_FIELDS], m.INSIGHTS_FILES], [file["column_fields"], file["files"]]);
+  assert.deepEqual([limits.maxFileBytes, limits.rows], [file["max_file_bytes"], file["max_rows"]]);
+  const { chart } = section;
+  assert.deepEqual([[...n.INSIGHTS_CHART_FIELDS], [...n.INSIGHTS_ALONG], [...m.INSIGHTS_UNITS]], [chart.fields, chart.along, chart.units]);
+  assert.deepEqual(limits.points, chart.max_points);
+  const charts = Object.entries(chart.charts as Record<string, { series: number[]; time_only: boolean }>);
+  assert.deepEqual(n.INSIGHTS_CHARTS, Object.fromEntries(charts.map(([k, v]) => [k, { series: v.series[1], timeOnly: v.time_only }])));
+  assert.deepEqual({ usual: limits.maxJsonResponse, export: limits.maxExportResponse }, section.max_json_response_bytes);
+  assert.match(section.header, /^X-Sonara-User/);
+});
+
+test("insights_extensions are checked offline like the server checks them", async () => {
+  const { checkManifest } = await import("../src/manifest.js");
+  type M = import("../src/manifest.js").Manifest;
+  const base = { id: "community.example.mood", name: "Mood", version: "1.0.0", sonara_api_version: "1", runtime: "container",
+    entrypoint: "http://mood:8080", minimum_sonara_version: "1.15.0", permissions: ["insights:extend", "statistics:read", "library:read"] } as M;
+  const good: NonNullable<M["insights_extensions"]>[number] = {
+    key: "mood", kind: "metric", scope: "personal", label: "Mood", description: "From a diary", unit: "score", combine: "average",
+    first_days: 90, inputs: ["listening_days", "top_genres"], fields: { city: { type: "string", title: "City", max_length: 60 } },
+    refresh_hours: 12, timeout_ms: 3000,
+  };
+  const every: NonNullable<M["insights_extensions"]> = [
+    good, { key: "tempo", kind: "dimension", label: "Tempo class", multiple: true },
+    { key: "sleep", kind: "widget", scope: "personal", label: "Sleep" },
+    { key: "year", kind: "report", scope: "server", permission: "library.manage", label: "The year", inputs: ["library_totals"] },
+    { key: "bills", kind: "billing", label: "Bill" }, { key: "sheet", kind: "export", label: "Excel", file: "xlsx", fields: good.fields },
+  ];
+  assert.deepEqual(checkManifest({ ...base, insights_extensions: every }), []);
+  assert.deepEqual(checkManifest(base), ["permissions: insights:extend needs insights_extensions"]);
+  const missing = { ...base, permissions: [], minimum_sonara_version: "1.14.9", insights_extensions: [good, { ...good, key: " mood " }, every[1], every[3]] };
+  assert.deepEqual(checkManifest(missing as M), [
+    "insights_extensions need the insights:extend permission", "insights_extensions need minimum_sonara_version 1.15.0 or later",
+    "insights_extensions[0]: needs the statistics:read permission", "insights_extensions[1]: needs the statistics:read permission",
+    "insights_extensions: a key is used twice", "insights_extensions[2]: needs the library:read permission",
+    "insights_extensions[3]: needs the library:read permission",
+  ]);
+  const where = "insights_extensions";
+  const units = "count, ms, percent, ratio, score, days, bytes, bytes_per_second, money, bpm, lufs, hz, kbps, rating";
+  assert.deepEqual(checkManifest({ ...base, insights_extensions: [
+    { key: "Mood", kind: "number", label: " ", description: "x".repeat(301), extra: 1, scope: "mine",
+      fields: { City: { type: "float", title: "City" }, token: { type: "string", title: "Token", secret: true } },
+      refresh_hours: 0, timeout_ms: null, first_days: 3651 },
+    { key: "bare", kind: "metric", label: "Bare", permission: "library.manage" },
+    { key: "ours", kind: "metric", scope: "server", label: "Ours", unit: "date", combine: "max", permission: "library.stream",
+      inputs: ["top_artists", "library_totals", "library_totals"], fields: { city: { type: "string", title: "City" } } },
+    { key: "mine", kind: "widget", scope: "personal", label: "Mine", permission: "system.manage", unit: "count", first_days: 1,
+      multiple: false, file: "csv", inputs: "top_artists" },
+    { key: "labels", kind: "dimension", label: "Labels", scope: "server", combine: "sum", inputs: ["library_totals"],
+      fields: { a: { type: "string", title: "A" } }, multiple: "yes" },
+    { key: "sheet", kind: "export", label: "Sheet", file: "exe" },
+    "bills",
+  ] } as unknown as M), [
+    `${where}[0]: unknown field extra`,
+    `${where}[0].key: 2-32 lower case letters, digits and _, starting with a letter`,
+    `${where}[0].kind: one of metric, dimension, report, widget, billing, export`,
+    `${where}[0].label: 1-60 characters`,
+    `${where}[0].description: at most 300 characters`,
+    `${where}[0].scope: personal (asked for each person who turned it on) or server`,
+    `${where}[0].fields.City: lower case letters, digits and _`,
+    `${where}[0].fields.City.type: one of string, integer, number, boolean`,
+    `${where}[0].fields.token: a person's Insights settings are never secret (use a settings panel)`,
+    `${where}[0].refresh_hours: 1-720 hours`,
+    `${where}[0].timeout_ms: 500-10000 milliseconds`,
+    `${where}[0].first_days: 1-3650 days`,
+    `${where}[1].scope: a metric names its scope: personal or server`,
+    `${where}[1].unit: one of ${units}`,
+    `${where}[2].fields: means nothing for server metric extensions`,
+    `${where}[2].permission: one of system.manage, storage.manage, library.manage, quality.manage, acquisition.manage, flow.manage`,
+    `${where}[2].inputs: unknown top_artists (there are library_totals)`,
+    `${where}[2].inputs: something is there twice`,
+    `${where}[2].unit: one of ${units}`,
+    `${where}[2].combine: one of sum, average, last`,
+    ...["unit", "first_days", "multiple", "file"].map((name) => `${where}[3].${name}: means nothing for widget extensions`),
+    `${where}[3].permission: means nothing for personal widget extensions`,
+    `${where}[3].inputs: a list of names`,
+    ...["scope", "inputs", "combine", "fields"].map((name) => `${where}[4].${name}: means nothing for dimension extensions`),
+    `${where}[4].multiple: true or false`,
+    `${where}[5].file: one of csv, tsv, txt, md, json, jsonl, xml, yaml, ics, pdf, parquet, sqlite, zip, xlsx, ods`,
+    `${where}[6]: an object with key, kind and label`,
+  ]);
+  const many = Array.from({ length: 17 }, (_, i) => ({
+    ...good, key: `mood_${i}`, fields: Object.fromEntries(Array.from({ length: 11 }, (_, n) => [`f${n}`, { type: "number" as const, title: "F" }])),
+  }));
+  const problems = checkManifest({ ...base, insights_extensions: many });
+  assert.ok(problems.includes("insights_extensions: at most 16"));
+  assert.ok(problems.includes("insights_extensions[0].fields: an object of at most 10 settings"));
+  assert.deepEqual(checkManifest({ ...base, insights_extensions: { mood: good } } as unknown as M), ["insights_extensions: a list of extensions"]);
+  const staticModule = { ...base, runtime: "static", entrypoint: null, permissions: ["ui:custom_code"], insights_extensions: [good] } as unknown as M;
+  assert.ok(checkManifest(staticModule).includes("insights_extensions: a static module has no service to ask"));
+});

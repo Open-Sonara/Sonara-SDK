@@ -36,6 +36,10 @@
  * Sonara Blend: `blendExtension()` declares what the module adds to Blends (compatibility scores, playlist strategies
  * and rules, voting, statistics cards, challenge questions, covers, a person's taste profile) and answers Sonara's
  * calls to it; `blendManifest()` lists the declarations. See `blend.ts`.
+ *
+ * Sonara Insights: `insightsExtension()` declares what the module adds to Insights (numbers per day, labels for recordings,
+ * widgets, reports, what a storage provider charged, file formats) and answers Sonara's calls to it; `insightsManifest()`
+ * lists the declarations. See `insights.ts`.
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -46,7 +50,8 @@ import { readAsset } from "./assets.js";
 import {
   blendAnswerProblems, blendExtensionSpec, pngAnswer, type BlendContext, type BlendHandler, type BlendRequest,
 } from "./blend.js";
-import { BLEND_KINDS, type BlendExtension, type BlendKind } from "./manifest.js";
+import { fileAnswer, insightsAnswerProblems, insightsExtensionSpec, type InsightsContext, type InsightsHandler, type InsightsRequest } from "./insights.js";
+import { BLEND_KINDS, INSIGHTS_KINDS, type BlendExtension, type BlendKind, type InsightsExtension, type InsightsKind } from "./manifest.js";
 import {
   ActionError, actionAnswer, automationContext, type ActionRequest, type Automation, type AutomationAction,
   type AutomationTrigger,
@@ -66,6 +71,9 @@ export type { ListPage, StorageObject, StorageProvider, StorageProviderSpec, Sto
 export { StreamFailed, type RequestBody, type StorageResponse } from "./storage-server.js";
 
 export const PREFIX = "/sonara/v1";
+/** The largest request body read, in bytes. A table to write as a file (an Insights export, up to 5,000 rows) is larger. */
+const MAX_BODY = 2_000_000;
+const MAX_INSIGHTS_BODY = 20_000_000;
 export const MAX_SKEW_S = 300;
 export const ACTIVATION_HELP =
   "No module secret, so Sonara's activation is refused. Start the module with SONARA_MODULE_SECRET set to the secret in " +
@@ -213,6 +221,7 @@ export class Module {
   private readonly automationTriggers = new Map<string, AutomationTrigger>();
   private readonly storage = new Map<string, RegisteredProvider>();
   private readonly blend = new Map<string, { spec: BlendExtension; handler: BlendHandler }>();
+  private readonly insights = new Map<string, { spec: InsightsExtension; handler: InsightsHandler }>();
   private identify: Handler | null = null;
   private healthCheck: (() => Awaitable<Record<string, unknown>>) | null = null;
   private readonly activated: ((body: Record<string, unknown>) => Awaitable<unknown>)[] = [];
@@ -345,6 +354,27 @@ export class Module {
   /** The manifest's `blend_extensions` section (needs the `blend:extend` permission and Sonara 1.14.0 or later). */
   blendManifest(): BlendExtension[] {
     return [...this.blend.values()].map(({ spec }) => ({ ...spec, ...(spec.fields ? { fields: { ...spec.fields } } : {}) }));
+  }
+
+  /**
+   * Declare an Insights extension (the manifest's `insights_extensions`, permission `insights:extend`) and answer Sonara's
+   * calls to it: `POST /sonara/v1/insights/<key>/<operation>`, the operation following from `kind` (`INSIGHTS_KINDS`). The
+   * spec is the manifest's entry (`InsightsExtension`); one Sonara would refuse throws. The handler gets the request as
+   * Sonara sent it and a context with `userId` (the person a personal extension or a file is for); an `export` handler may
+   * return the file's text or bytes. An answer Sonara would refuse is logged here with the reasons
+   * (`insightsAnswerProblems()`) and sent anyway: Sonara drops it and keeps what it knew.
+   */
+  insightsExtension<K extends InsightsKind>(key: string, spec: Omit<InsightsExtension, "key" | "kind"> & { kind: K }, handler: InsightsHandler<K>): this {
+    this.insights.set(key, { spec: insightsExtensionSpec(key, spec), handler: handler as unknown as InsightsHandler });
+    return this;
+  }
+
+  /** The manifest's `insights_extensions` section (needs the `insights:extend` permission, `statistics:read` or `library:read`
+   * for what the extensions are sent, and Sonara 1.15.0 or later). */
+  insightsManifest(): InsightsExtension[] {
+    return [...this.insights.values()].map(({ spec }) => ({
+      ...spec, ...(spec.inputs ? { inputs: [...spec.inputs] } : {}), ...(spec.fields ? { fields: { ...spec.fields } } : {}),
+    }));
   }
 
   recognize(fn: Handler): this {
@@ -503,6 +533,7 @@ export class Module {
     }
     if (route.startsWith("/automation/actions/") && method === "POST") return this.automation(request, route.slice("/automation/actions/".length));
     if (route.startsWith("/blend/") && method === "POST") return this.blendCall(request, route.slice("/blend/".length));
+    if (route.startsWith("/insights/") && method === "POST") return this.insightsCall(request, route.slice("/insights/".length));
     if (route === "/recognition/identify" && method === "POST") {
       return this.identify ? { status: 200, body: await this.identify(request) } : { status: 404, body: { error: "not supported" } };
     }
@@ -545,6 +576,24 @@ export class Module {
     return { status: 200, body: answer };
   }
 
+  private async insightsCall(request: ModuleRequest, rest: string): Promise<ModuleResponse> {
+    const at = rest.indexOf("/");
+    const [key, operation] = at < 0 ? [rest, ""] : [rest.slice(0, at), rest.slice(at + 1)];
+    const found = this.insights.get(key);
+    if (!found) return { status: 404, body: { error: "no such Insights extension" } };
+    const kind = found.spec.kind;
+    if (operation !== INSIGHTS_KINDS[kind]) return { status: 404, body: { error: "not supported" } };
+    const context: InsightsContext = { key, kind, userId: request.userId, headers: request.headers };
+    const result = await found.handler(request.body as unknown as InsightsRequest, context);
+    const file = typeof result === "string" || result instanceof Uint8Array;
+    const answer = file && kind === "export" ? fileAnswer(result) : (result ?? {});
+    // null: the names of labels may have been sent with an earlier call
+    const problems = insightsAnswerProblems({ ...request.body, kind }, answer, found.spec, null);
+    if (problems.length)
+      console.warn(JSON.stringify({ level: "warning", message: `Sonara will drop this answer of Insights extension ${key}`, problems: problems.slice(0, 5) }));
+    return { status: 200, body: answer };
+  }
+
   /** Run a small HTTP server (Node's `http` module). */
   serve(port = 8080, host = "0.0.0.0"): Server {
     if (this.secret === null && !this.insecureActivation) this.explain();
@@ -555,10 +604,11 @@ export class Module {
         return;
       }
       const chunks: Buffer[] = [];
+      const limit = (req.url ?? "/").startsWith(`${PREFIX}/insights/`) ? MAX_INSIGHTS_BODY : MAX_BODY;
       let size = 0;
       req.on("data", (chunk: Buffer) => {
         size += chunk.length;
-        if (size <= 2_000_000) chunks.push(chunk);
+        if (size <= limit) chunks.push(chunk);
       });
       req.on("end", () => {
         this.handleRaw(req.method ?? "GET", req.url ?? "/", req.headers, Buffer.concat(chunks)).then(({ status, headers, body }) => {

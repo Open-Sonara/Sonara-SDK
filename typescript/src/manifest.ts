@@ -4,8 +4,8 @@ import { checkVersionTypes, type VersionType } from "./versions.js";
 
 /**
  * Module manifest types and an offline check (the `automation`, `storage`, `version_types`, `watch_targets`,
- * `migration_adapters` and `blend_extensions` sections included). The server validates strictly; `POST /api/v1/modules/validate` gives the
- * full report. `assetsFromFolder` (in `sonara-sdk/module`, Node) builds the `assets` section.
+ * `migration_adapters`, `blend_extensions` and `insights_extensions` sections included). The server validates strictly;
+ * `POST /api/v1/modules/validate` gives the full report. `assetsFromFolder` (in `sonara-sdk/module`, Node) builds the `assets` section.
  */
 
 export const PERMISSIONS = [
@@ -13,7 +13,7 @@ export const PERMISSIONS = [
   "statistics:read", "imports:create", "downloads:read", "downloads:request", "events:subscribe",
   "recognition:audio", "users:read", "ui:custom_code", "library:scan", "inbox:upload", "analysis:write",
   "notifications:read", "automation:triggers", "automation:actions", "storage:adapter", "versions:write",
-  "watch:targets", "migration:adapter", "blend:extend",
+  "watch:targets", "migration:adapter", "blend:extend", "insights:extend",
 ] as const;
 
 /** Scopes only a module's service key gets (personal API keys can't use the endpoints behind them). */
@@ -81,6 +81,10 @@ export const EVENTS = [
   "blend.track_suggested", "blend.track_approved", "blend.shared_favorite", "blend.compatibility_reached",
   "blend.discovery_liked", "blend.track_unavailable", "blend.track_available", "blend.milestone_reached",
   "blend.recap_ready",
+  // Sonara Insights (Phase 43): the person's own listening and reports, and one about the library (the last, a system
+  // event); ids, counts, codes and days only
+  "insights.milestone_reached", "insights.streak_reached", "insights.favorite_artist_changed", "insights.genre_discovered",
+  "insights.report_ready", "insights.report_failed", "insights.export_ready", "insights.completeness_dropped",
 ] as const;
 
 export const CAPABILITIES = [
@@ -280,6 +284,9 @@ export interface Manifest {
   /** Sonara Blend: what the module adds to Blends (up to 16; needs `blend:extend` and `minimum_sonara_version` 1.14.0;
    * `module.blendManifest()`). */
   blend_extensions?: BlendExtension[];
+  /** Sonara Insights: what the module adds to Insights (up to 16; needs `insights:extend`, the permissions its inputs need
+   * and `minimum_sonara_version` 1.15.0; `module.insightsManifest()`). */
+  insights_extensions?: InsightsExtension[];
 }
 
 /** Something a module adds to Sonara Blend (the manifest's `blend_extensions`): its kind, the form a Blend's owner fills
@@ -302,6 +309,51 @@ export interface BlendExtension {
 }
 
 export type BlendKind = keyof typeof BLEND_KINDS;
+
+/** Something a module adds to Sonara Insights (the manifest's `insights_extensions`): its kind, whom it is about, what it
+ * would like to be sent, and how often and how long Sonara asks. Settings that mean nothing for the kind are refused. */
+export interface InsightsExtension {
+  /** 2-32 lower case letters, digits and _, starting with a letter. Sonara calls `POST /sonara/v1/insights/<key>/<operation>`;
+   * queries, dashboards and reports name it `module:<module id>:<key>`. */
+  key: string;
+  /** What it adds; each kind has one operation (`INSIGHTS_KINDS`). */
+  kind: InsightsKind;
+  /** 1-60 characters. */
+  label: string;
+  /** At most 300 characters. */
+  description?: string;
+  /** Metric, widget and report (and needed there): `personal`, for each person who turned it on, or `server`. */
+  scope?: InsightsScope;
+  /** Scope `server` only: the Sonara permission people need to see it (`system.manage` by default). */
+  permission?: InsightsReader;
+  /** Metric, widget and report: the totals it would like with each call (`INSIGHTS_INPUTS`: those of its scope, and the
+   * module permission each needs). A person may withhold any of them. */
+  inputs?: InsightsInput[];
+  /** Scope `personal` and file formats only: the form each person fills in (up to 10 settings), like `config_schema` but
+   * never secret; the values are sent as `config`. */
+  fields?: Record<string, ConfigField>;
+  /** How long an answer counts as new (1-720 hours; 24 by default). */
+  refresh_hours?: number;
+  /** How long Sonara waits for an answer (500-10000 ms; 5000 by default). */
+  timeout_ms?: number;
+  /** Metric (and needed there): what the numbers are. */
+  unit?: InsightsUnit;
+  /** Metric: how its days become weeks, months and a total (`sum` by default). */
+  combine?: (typeof INSIGHTS_COMBINE)[number];
+  /** Metric: how many days back it is asked the first time (1-3650; 365 by default). */
+  first_days?: number;
+  /** Dimension: a recording may have up to 5 of the labels, not just one. */
+  multiple?: boolean;
+  /** File format (and needed there): the file it writes. */
+  file?: InsightsFile;
+}
+
+export type InsightsKind = keyof typeof INSIGHTS_KINDS;
+export type InsightsScope = (typeof INSIGHTS_SCOPES)[number];
+export type InsightsInput = { [S in InsightsScope]: keyof (typeof INSIGHTS_INPUTS)[S] }[InsightsScope];
+export type InsightsReader = (typeof INSIGHTS_READERS)[number];
+export type InsightsUnit = (typeof INSIGHTS_UNITS)[number];
+export type InsightsFile = keyof typeof INSIGHTS_FILES;
 
 /** A kind of monitoring target a module adds to Sonara Watch (the manifest's `watch_targets`). */
 export interface WatchTargetType {
@@ -472,6 +524,56 @@ export const BLEND_TIMEOUT_MS = { minimum: 500, maximum: 10_000, default: 5000 }
 /** Under `/sonara/v1`, called by Sonara. */
 export const BLEND_PATH = "/blend/{key}/{operation}";
 /**
+ * Sonara Insights (Phase 43): the manifest's `insights_extensions`, what the module adds to Insights (statistics, dashboards,
+ * reports and files). Needs the `insights:extend` permission (and the other way round), the permissions its inputs need,
+ * and `minimum_sonara_version` 1.15.0; never on static modules. Each extension has one kind, and each kind one operation
+ * (`INSIGHTS_KINDS`): Sonara calls `POST /sonara/v1/insights/<key>/<operation>`, signed, from background jobs only, and
+ * keeps the answer. What is sent and what may come back: `insights.ts`.
+ */
+export const INSIGHTS_PERMISSION = "insights:extend";
+/** The lowest `minimum_sonara_version`. */
+export const INSIGHTS_SINCE = "1.15.0";
+export const INSIGHTS_EXTENSION_KEY = /^[a-z][a-z0-9_]{1,31}$/;
+export const INSIGHTS_EXTENSION_KEYS = [
+  "key", "kind", "label", "description", "scope", "permission", "inputs", "fields", "refresh_hours", "timeout_ms", "unit", "combine",
+  "first_days", "multiple", "file",
+] as const;
+export const INSIGHTS_KINDS = {
+  metric: "values", dimension: "labels", report: "document", widget: "content", billing: "charges", export: "file",
+} as const;
+/** The kinds that name their scope. */
+export const INSIGHTS_SCOPED = ["metric", "report", "widget"] as const;
+export const INSIGHTS_SCOPES = ["personal", "server"] as const;
+/** What an extension of each scope may ask for, and the module permission it needs besides `insights:extend`. */
+export const INSIGHTS_INPUTS = {
+  personal: { listening_days: "statistics:read", top_artists: "statistics:read", top_tracks: "statistics:read", top_genres: "statistics:read" },
+  server: { library_totals: "library:read" },
+} as const;
+/** A dimension is sent titles and artists of the library's recordings. */
+export const INSIGHTS_LABELS_NEED = "library:read";
+/** The Sonara permissions an extension about the server may name (who sees it; the first by default). */
+export const INSIGHTS_READERS = [
+  "system.manage", "storage.manage", "library.manage", "quality.manage", "acquisition.manage", "flow.manage",
+] as const;
+export const INSIGHTS_UNITS = [
+  "count", "ms", "percent", "ratio", "score", "days", "bytes", "bytes_per_second", "money", "bpm", "lufs", "hz", "kbps", "rating",
+] as const;
+export const INSIGHTS_COMBINE = ["sum", "average", "last"] as const;
+/** The files an export format may write, and what Sonara serves them as. */
+export const INSIGHTS_FILES = {
+  csv: "text/csv", tsv: "text/tab-separated-values", txt: "text/plain", md: "text/markdown", json: "application/json",
+  jsonl: "application/x-ndjson", xml: "application/xml", yaml: "application/yaml", ics: "text/calendar", pdf: "application/pdf",
+  parquet: "application/vnd.apache.parquet", sqlite: "application/vnd.sqlite3", zip: "application/zip",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ods: "application/vnd.oasis.opendocument.spreadsheet",
+} as const;
+export const INSIGHTS_LIMITS = { extensions: 16, fields: 10, label: 60, description: 300 } as const;
+/** Minimum, maximum and default of `refresh_hours`, `first_days` and `timeout_ms`. */
+export const INSIGHTS_REFRESH_HOURS = { minimum: 1, maximum: 720, default: 24 } as const;
+export const INSIGHTS_FIRST_DAYS = { minimum: 1, maximum: 3650, default: 365 } as const;
+export const INSIGHTS_TIMEOUT_MS = { minimum: 500, maximum: 10_000, default: 5000 } as const;
+/** Under `/sonara/v1`, called by Sonara. */
+export const INSIGHTS_PATH = "/insights/{key}/{operation}";
+/**
  * `get_music_videos` (provider capability `music_videos`): body `{ track: { title, artists, album, duration_ms, isrc,
  * musicbrainz_recording_id }, limit }`, answer `{ videos: [{ url, title, channel?, duration_ms?, official?, kind?,
  * confidence? }] }` — videos on these services, which Sonara plays in their own embedded players.
@@ -514,7 +616,146 @@ export function checkManifest(manifest: Manifest): string[] {
   return [...problems, ...configProblems(manifest.config_schema), ...uiProblems(manifest, frontend, permissions), ...assetsProblems(manifest.assets),
     ...checkAutomation(manifest.automation, permissions), ...checkStorage(manifest.storage, permissions, manifest.capabilities ?? [], manifest.runtime),
     ...checkVersionTypes(manifest.version_types, permissions, manifest.runtime), ...watchTargetProblems(manifest, permissions),
-    ...migrationAdapterProblems(manifest, permissions), ...blendExtensionProblems(manifest, permissions)];
+    ...migrationAdapterProblems(manifest, permissions), ...blendExtensionProblems(manifest, permissions),
+    ...insightsExtensionsProblems(manifest, permissions)];
+}
+
+/** `insights_extensions` checked like the server checks it: each extension (`insightsExtensionProblems`), unique keys, at
+ * most 16, the `insights:extend` permission going together with the section, the permissions the extensions' inputs need,
+ * Sonara 1.15.0 or later, and never on static modules. */
+function insightsExtensionsProblems(manifest: Manifest, permissions: readonly string[]): string[] {
+  const extensions: unknown = manifest.insights_extensions;
+  if (extensions === undefined || extensions === null || (Array.isArray(extensions) && extensions.length === 0))
+    return permissions.includes(INSIGHTS_PERMISSION) ? [`permissions: ${INSIGHTS_PERMISSION} needs insights_extensions`] : [];
+  if (!Array.isArray(extensions)) return ["insights_extensions: a list of extensions"];
+  const problems: string[] = [];
+  if (manifest.runtime === "static") problems.push("insights_extensions: a static module has no service to ask");
+  if (!permissions.includes(INSIGHTS_PERMISSION)) problems.push(`insights_extensions need the ${INSIGHTS_PERMISSION} permission`);
+  // left out, Sonara takes it for 0.1.0
+  if (olderThan(manifest.minimum_sonara_version ?? "0.1.0", INSIGHTS_SINCE))
+    problems.push(`insights_extensions need minimum_sonara_version ${INSIGHTS_SINCE} or later`);
+  if (extensions.length > INSIGHTS_LIMITS.extensions) problems.push(`insights_extensions: at most ${INSIGHTS_LIMITS.extensions}`);
+  const seen = new Set<string>();
+  extensions.forEach((spec: unknown, i) => {
+    const where = `insights_extensions[${i}]`;
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      problems.push(`${where}: an object with key, kind and label`);
+      return;
+    }
+    problems.push(...insightsExtensionProblems(where, spec as Loose));
+    for (const needed of insightsExtensionNeeds(spec as Loose)) if (!permissions.includes(needed)) problems.push(`${where}: needs the ${needed} permission`);
+    const raw = (spec as Loose)["key"];
+    if (typeof raw !== "string" || !INSIGHTS_EXTENSION_KEY.test(raw.trim())) return;
+    if (seen.has(raw.trim())) problems.push("insights_extensions: a key is used twice");
+    seen.add(raw.trim());
+  });
+  return problems;
+}
+
+/** Whether a version is before `since` (what comes after the third number doesn't count; false for what isn't a version). */
+function olderThan(version: string, since: string): boolean {
+  const numbers = (value: string) => /^(\d+)\.(\d+)\.(\d+)/.exec(value)?.slice(1).map(Number);
+  const [a, b] = [numbers(version), numbers(since)];
+  if (!a || !b) return false;
+  const at = a.findIndex((n, i) => n !== b[i]);
+  return at >= 0 && (a[at] as number) < (b[at] as number);
+}
+
+/** The module permissions an entry of `insights_extensions` needs besides `insights:extend`. */
+export function insightsExtensionNeeds(extension: Loose): string[] {
+  const needed = new Set<string>();
+  const { kind, scope, inputs } = extension;
+  if (has(INSIGHTS_SCOPED, kind) && has(INSIGHTS_SCOPES, scope) && Array.isArray(inputs)) {
+    const known: Record<string, string> = INSIGHTS_INPUTS[scope as InsightsScope];
+    for (const input of inputs) if (typeof input === "string" && Object.hasOwn(known, input.trim())) needed.add(known[input.trim()] as string);
+  }
+  if (kind === "dimension") needed.add(INSIGHTS_LABELS_NEED);
+  return [...needed].sort();
+}
+
+/** One entry of `insights_extensions`: what the server's InsightsExtensionSpec refuses (texts and field names are trimmed
+ * first, as the server trims them; a missing key takes the default). */
+export function insightsExtensionProblems(where: string, extension: Loose): string[] {
+  const problems: string[] = [];
+  for (const name of Object.keys(extension)) if (!has(INSIGHTS_EXTENSION_KEYS, name)) problems.push(`${where}: unknown field ${name}`);
+  const { key, label, description, permission, unit, file, combine, multiple } = extension;
+  const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : value);
+  if (typeof key !== "string" || !INSIGHTS_EXTENSION_KEY.test(key.trim())) problems.push(`${where}.key: 2-32 lower case letters, digits and _, starting with a letter`);
+  const kinds = Object.keys(INSIGHTS_KINDS);
+  const kind = has(kinds, extension["kind"]) ? (extension["kind"] as InsightsKind) : undefined;
+  if (!kind) problems.push(`${where}.kind: one of ${kinds.join(", ")}`);
+  if (typeof label !== "string" || label.trim().length < 1 || label.trim().length > INSIGHTS_LIMITS.label) problems.push(`${where}.label: 1-${INSIGHTS_LIMITS.label} characters`);
+  if (description !== undefined && description !== null && (typeof description !== "string" || description.trim().length > INSIGHTS_LIMITS.description))
+    problems.push(`${where}.description: at most ${INSIGHTS_LIMITS.description} characters`);
+  const scoped = has(INSIGHTS_SCOPED, kind);
+  const given = extension["scope"] ?? undefined;
+  const scope = has(INSIGHTS_SCOPES, given) ? (given as InsightsScope) : undefined;
+  if (given !== undefined && !scope) problems.push(`${where}.scope: personal (asked for each person who turned it on) or server`);
+  else if (scoped && !scope) problems.push(`${where}.scope: a ${kind} names its scope: personal or server`);
+  if (kind) problems.push(...insightsMisplaced(where, extension, kind, scope));
+  if (permission !== undefined && permission !== null && !has(INSIGHTS_READERS, trimmed(permission))) problems.push(`${where}.permission: one of ${INSIGHTS_READERS.join(", ")}`);
+  const inputs: unknown = extension["inputs"] === undefined ? [] : extension["inputs"];
+  if (!Array.isArray(inputs) || !inputs.every((i) => typeof i === "string")) problems.push(`${where}.inputs: a list of names`);
+  else if (scoped && scope) {
+    const names = inputs.map((i: string) => i.trim());
+    const known = Object.keys(INSIGHTS_INPUTS[scope]);
+    for (const name of names) if (!known.includes(name)) problems.push(`${where}.inputs: unknown ${name} (there are ${known.join(", ")})`);
+    if (new Set(names).size !== names.length) problems.push(`${where}.inputs: something is there twice`);
+  }
+  problems.push(...insightsFieldProblems(where, extension["fields"] === undefined ? {} : extension["fields"]));
+  if (kind === "metric" && !has(INSIGHTS_UNITS, trimmed(unit))) problems.push(`${where}.unit: one of ${INSIGHTS_UNITS.join(", ")}`);
+  if (combine !== undefined && combine !== null && !has(INSIGHTS_COMBINE, combine)) problems.push(`${where}.combine: one of ${INSIGHTS_COMBINE.join(", ")}`);
+  if (multiple !== undefined && multiple !== null && typeof multiple !== "boolean") problems.push(`${where}.multiple: true or false`);
+  if (kind === "export" && !has(Object.keys(INSIGHTS_FILES), trimmed(file))) problems.push(`${where}.file: one of ${Object.keys(INSIGHTS_FILES).join(", ")}`);
+  for (const [name, range, noun] of [["refresh_hours", INSIGHTS_REFRESH_HOURS, "hours"], ["timeout_ms", INSIGHTS_TIMEOUT_MS, "milliseconds"],
+    ["first_days", INSIGHTS_FIRST_DAYS, "days"]] as const) {
+    const value = extension[name] === undefined ? range.default : extension[name];
+    if (name === "first_days" && value === null) continue; // like leaving it out; null isn't for the others
+    if (!isNumber(value) || !Number.isInteger(value) || value < range.minimum || value > range.maximum) problems.push(`${where}.${name}: ${range.minimum}-${range.maximum} ${noun}`);
+  }
+  return problems;
+}
+
+/** Settings of an extension that mean nothing for its kind and scope, which the server refuses. */
+function insightsMisplaced(where: string, extension: Loose, kind: InsightsKind, scope: InsightsScope | undefined): string[] {
+  const scoped = has(INSIGHTS_SCOPED, kind);
+  const metric = kind === "metric";
+  const fits: Record<string, boolean> = {
+    scope: scoped, inputs: scoped, unit: metric, combine: metric, first_days: metric, multiple: kind === "dimension", file: kind === "export",
+  };
+  if (!scoped || scope) {
+    // without its scope, what depends on it can't be told
+    fits["permission"] = scoped && scope === "server";
+    fits["fields"] = scope === "personal" || kind === "export";
+  }
+  const problems: string[] = [];
+  for (const [name, fitting] of Object.entries(fits)) {
+    const value = extension[name];
+    const nothing = value === undefined || value === null || (name === "inputs" && Array.isArray(value) && !value.length) ||
+      (name === "fields" && typeof value === "object" && !Array.isArray(value) && !Object.keys(value as Loose).length);
+    if (!fitting && !nothing) {
+      const what = scoped && (name === "permission" || name === "fields") ? `${scope} ${kind}` : kind;
+      problems.push(`${where}.${name}: means nothing for ${what} extensions`);
+    }
+  }
+  return problems;
+}
+
+function insightsFieldProblems(where: string, fields: unknown): string[] {
+  if (!fields || typeof fields !== "object" || Array.isArray(fields) || Object.keys(fields).length > INSIGHTS_LIMITS.fields)
+    return [`${where}.fields: an object of at most ${INSIGHTS_LIMITS.fields} settings`];
+  const problems: string[] = [];
+  for (const [name, field] of Object.entries(fields as Loose)) {
+    const at = `${where}.fields.${name}`;
+    if (!CONFIG_KEY.test(name.trim())) problems.push(`${at}: lower case letters, digits and _`);
+    if (!field || typeof field !== "object" || Array.isArray(field)) {
+      problems.push(`${at}: an object with type and title`);
+      continue;
+    }
+    problems.push(...configFieldProblems(at, field as Loose));
+    if ((field as Loose)["secret"] === true) problems.push(`${at}: a person's Insights settings are never secret (use a settings panel)`);
+  }
+  return problems;
 }
 
 /** `blend_extensions` checked like the server checks it: each extension (`blendExtensionFieldProblems`), unique keys,
